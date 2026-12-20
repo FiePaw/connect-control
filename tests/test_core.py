@@ -1,0 +1,498 @@
+"""Unit & integration tests for connect-control core protocol, multi-monitor topology, Win32 structs, and loopback handshake."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import socket
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.config import AppConfig
+from core.protocol import (
+    MSG_CLIPBOARD_TEXT,
+    MSG_HELLO,
+    PacketCipher,
+    pin_fingerprint,
+)
+from core.topology import TopologyManager
+from win32.clipboard import HAS_PIL, _dib_to_png_bytes, _png_bytes_to_dib
+from win32.display import MonitorInfo, enable_dpi_awareness, get_monitors
+from win32.input_inject import INPUT
+
+
+def test_protocol_aes_gcm_roundtrip_and_wrong_pin():
+    c1 = PacketCipher("123456")
+    c2 = PacketCipher("123456")
+    bad = PacketCipher("654321")
+
+    frame = c1.encrypt_tcp_json(MSG_HELLO, {"name": "PC-B", "monitors": 2})
+    # Strip 4-byte length prefix
+    mtype, body = c2.decrypt_tcp_body(frame[4:])
+    assert mtype == MSG_HELLO
+    assert b"PC-B" in body
+
+    with pytest.raises(Exception):
+        bad.decrypt_tcp_body(frame[4:])
+
+    udp = c1.encrypt_udp_mouse(seq=42, x=-1250, y=540, flags=1)
+    assert c2.decrypt_udp_mouse(udp) == (42, -1250, 540, 1)
+
+    with pytest.raises(Exception):
+        bad.decrypt_udp_mouse(udp)
+
+    assert pin_fingerprint("123456") == pin_fingerprint("123456")
+    assert pin_fingerprint("123456") != pin_fingerprint("654321")
+
+
+def test_topology_multimonitor_negative_coords_and_return():
+    master_mons = [MonitorInfo(0, "DISPLAY1", 0, 0, 1920, 1080, 1920, 1080, True)]
+    # Client has 2 displays: Monitor 1 on the left (-1920..0), Monitor 2 primary (0..1920)
+    client_mons = [
+        MonitorInfo(0, "DISPLAY2", -1920, 0, 0, 1080, 1920, 1080, False),
+        MonitorInfo(1, "DISPLAY1", 0, 0, 1920, 1080, 1920, 1080, True),
+    ]
+
+    topo = TopologyManager("master", "MASTER-PC", master_mons)
+    client = topo.upsert_client("client-a", "LAPTOP-DUAL", client_mons, "192.168.1.50")
+
+    # Auto-placed cleanly to the right of Master
+    assert client.canvas_x == 1920
+    assert client.canvas_y == 0
+    assert client.width == 3840
+
+    # Master cursor hits right edge at (1919, 500) moving right -> enters Client's left monitor (-1920..0)
+    res = topo.check_master_exit(1919, 500, dx=5, dy=0)
+    assert res is not None
+    dev_id, lx, ly = res
+    assert dev_id == "client-a"
+    assert -1920 <= lx < -1900
+    assert ly == 500
+
+    # Move seamlessly across Client's Monitor 1 (-1920..0) into Monitor 2 (0..1920)
+    nid, nx, ny, switched = topo.step_remote_cursor("client-a", -10, 500, dx=30, dy=0)
+    assert not switched
+    assert nid == "client-a"
+    assert nx == 20 and ny == 500
+
+    # Push past Client's rightmost edge (1920) where no neighbor exists -> clamps inside Monitor 2
+    nid, nx, ny, switched = topo.step_remote_cursor("client-a", 1915, 500, dx=40, dy=0)
+    assert not switched
+    assert nid == "client-a"
+    assert nx == 1919
+
+    # Move left past Client's leftmost edge (-1920) -> returns cleanly to Master!
+    nid, nx, ny, switched = topo.step_remote_cursor("client-a", -1918, 500, dx=-10, dy=0)
+    assert switched
+    assert nid == "master"
+    assert 1900 <= nx < 1920
+    assert ny == 500
+
+
+def test_topology_mixed_resolution_edge_fallback():
+    # Master is 2560x1440; Client is 1366x768 placed to the right, top-aligned
+    master_mons = [MonitorInfo(0, "DISPLAY1", 0, 0, 2560, 1440, 2560, 1440, True)]
+    client_mons = [MonitorInfo(0, "DISPLAY1", 0, 0, 1366, 768, 1366, 768, True)]
+    topo = TopologyManager("master", "MASTER-1440P", master_mons)
+    topo.upsert_client("client-hd", "LAPTOP-768P", client_mons, "192.168.1.60")
+
+    # Cross right at y=1200 (below Client's 768 bottom edge) -> should still transition cleanly to y=767
+    res = topo.check_master_exit(2559, 1200, dx=6, dy=0)
+    assert res is not None
+    dev_id, lx, ly = res
+    assert dev_id == "client-hd"
+    assert 0 <= lx < 20
+    assert ly == 767
+
+
+def test_win32_displays_and_input_struct_size():
+    enable_dpi_awareness()
+    mons = get_monitors()
+    assert len(mons) >= 1
+    assert all(m.width > 0 and m.height > 0 for m in mons)
+    # On 64-bit Windows, Win32 INPUT struct MUST be 40 bytes
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(INPUT) == 40
+
+
+def test_clipboard_png_dib_roundtrip():
+    if not HAS_PIL:
+        pytest.skip("Pillow not installed")
+    from PIL import Image
+
+    img = Image.new("RGB", (32, 24), color=(16, 185, 129))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    dib = _png_bytes_to_dib(buf.getvalue())
+    assert dib is not None and len(dib) > 40
+
+    png_back = _dib_to_png_bytes(dib)
+    assert png_back is not None
+    img_back = Image.open(io.BytesIO(png_back))
+    assert img_back.size == (32, 24)
+    assert img_back.getpixel((5, 5))[:3] == (16, 185, 129)
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def test_loopback_master_client_handshake_and_topology():
+    from core.network_client import ClientController
+    from core.network_master import MasterController
+
+    tcp_port = _free_port()
+    udp_port = _free_port()
+    disc_port = _free_port()
+
+    m_cfg = AppConfig(
+        device_id="test-master",
+        device_name="TEST-MASTER",
+        mode="master",
+        pin="778899",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+    )
+    c_cfg = AppConfig(
+        device_id="test-client",
+        device_name="TEST-CLIENT-2MON",
+        mode="client",
+        pin="778899",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        manual_host="127.0.0.1",
+    )
+
+    logs: list[str] = []
+    master = MasterController(m_cfg, on_log=logs.append, on_state_changed=lambda: None)
+    client = ClientController(
+        c_cfg,
+        on_log=logs.append,
+        on_state_changed=lambda: None,
+        on_masters_updated=lambda _m: None,
+    )
+    # Simulate a 2-monitor client
+    client.monitors = [
+        MonitorInfo(0, "DISPLAY1", 0, 0, 1920, 1080, 1920, 1080, True),
+        MonitorInfo(1, "DISPLAY2", 1920, 0, 3840, 1080, 1920, 1080, False),
+    ]
+
+    try:
+        master.start()
+        # Keep client.monitors as our simulated 2-monitor list after start
+        orig_get_monitors = get_monitors
+        import core.network_client as nc_mod
+        nc_mod.get_monitors = lambda: [
+            MonitorInfo(0, "DISPLAY1", 0, 0, 1920, 1080, 1920, 1080, True),
+            MonitorInfo(1, "DISPLAY2", 1920, 0, 3840, 1080, 1920, 1080, False),
+        ]
+        try:
+            client.start(manual_host="127.0.0.1")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if client.is_connected and master.topology.get_device("test-client") is not None:
+                    break
+                time.sleep(0.1)
+
+            assert client.is_connected, f"Client failed to connect. Logs: {logs}"
+            node = master.topology.get_device("test-client")
+            assert node is not None
+            assert len(node.monitors) == 2
+            assert node.width == 3840
+        finally:
+            nc_mod.get_monitors = orig_get_monitors
+    finally:
+        client.stop()
+        master.stop()
+
+
+def test_touchpad_injected_wheel_captured_and_own_magic_ignored():
+    from win32.input_hook import (
+        MSLLHOOKSTRUCT,
+        MasterInputHook,
+        POINT,
+        WM_MOUSEHWHEEL,
+        WM_MOUSEWHEEL,
+    )
+    from win32.input_inject import CC_INJECT_MAGIC
+
+    received = []
+    hook = MasterInputHook(
+        on_local_move=lambda *a: False,
+        on_remote_move=lambda *a: None,
+        on_remote_mouse_event=received.append,
+        on_remote_key_event=lambda *a: None,
+        on_failsafe=lambda: None,
+    )
+    hook._running = True
+    hook._remote_active = True
+
+    # Simulate Precision Touchpad vertical fine scroll (-24) with LLMHF_INJECTED (flags=1), dwExtraInfo=0
+    st_v = MSLLHOOKSTRUCT(
+        pt=POINT(500, 500),
+        mouseData=(((-24) & 0xFFFF) << 16),
+        flags=0x00000001,
+        time=0,
+        dwExtraInfo=0,
+    )
+    res_v = hook._mouse_proc(0, WM_MOUSEWHEEL, ctypes.addressof(st_v))
+    assert res_v == 1  # Suppressed on Master!
+
+    # Simulate Precision Touchpad horizontal scroll (+30) with LLMHF_INJECTED
+    st_h = MSLLHOOKSTRUCT(
+        pt=POINT(500, 500),
+        mouseData=((30 & 0xFFFF) << 16),
+        flags=0x00000001,
+        time=0,
+        dwExtraInfo=0,
+    )
+    res_h = hook._mouse_proc(0, WM_MOUSEHWHEEL, ctypes.addressof(st_h))
+    assert res_h == 1
+
+    # Verify queued events
+    k1, d1 = hook._event_queue.get_nowait()
+    k2, d2 = hook._event_queue.get_nowait()
+    assert k1 == "rmouse" and d1 == {"kind": "wheel", "delta": -24, "horiz": False}
+    assert k2 == "rmouse" and d2 == {"kind": "wheel", "delta": 30, "horiz": True}
+
+    # Verify our own SendInput magic tag is passed through (not re-captured)
+    st_own = MSLLHOOKSTRUCT(
+        pt=POINT(500, 500),
+        mouseData=((120 & 0xFFFF) << 16),
+        flags=0x00000001,
+        time=0,
+        dwExtraInfo=CC_INJECT_MAGIC,
+    )
+    hook._mouse_proc(0, WM_MOUSEWHEEL, ctypes.addressof(st_own))
+    assert hook._event_queue.empty()
+
+
+def test_capture_shield_blocks_hit_test_in_remote_mode():
+    from ctypes import wintypes
+    from win32.input_hook import MasterInputHook, POINT, get_cursor_pos, set_cursor_pos
+
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+
+    orig_x, orig_y = get_cursor_pos()
+    hook = MasterInputHook(
+        on_local_move=lambda *a: False,
+        on_remote_move=lambda *a: None,
+        on_remote_mouse_event=lambda *a: None,
+        on_remote_key_event=lambda *a: None,
+        on_failsafe=lambda: None,
+    )
+    try:
+        hook.start()
+        assert hook.shield_hwnd is not None
+
+        hook.enter_remote_mode(400, 400)
+        time.sleep(0.08)
+        hit = user32.WindowFromPoint(POINT(400, 400))
+        assert hit == hook.shield_hwnd
+
+        hook.exit_remote_mode(orig_x, orig_y)
+        time.sleep(0.08)
+        hit_after = user32.WindowFromPoint(POINT(400, 400))
+        assert hit_after != hook.shield_hwnd
+    finally:
+        hook.stop()
+        set_cursor_pos(orig_x, orig_y)
+
+
+def test_scroll_config_clamping_and_persistence(tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(scroll_sensitivity=9.5, scroll_reverse=True)
+    cfg.save(cfg_path)
+
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.scroll_sensitivity == 4.0
+    assert loaded.scroll_reverse is True
+
+    cfg2 = AppConfig(scroll_sensitivity=0.01, scroll_reverse=False)
+    cfg2.save(cfg_path)
+    loaded2 = AppConfig.load(cfg_path)
+    assert loaded2.scroll_sensitivity == 0.2
+    assert loaded2.scroll_reverse is False
+
+
+def test_master_scroll_sensitivity_reverse_and_fractional_accumulation():
+    import json
+    from core.network_master import ClientSession, MasterController
+    from core.protocol import MSG_MOUSE_EVENT
+
+    cfg = AppConfig(
+        device_id="scroll-master",
+        device_name="SCROLL-MASTER",
+        pin="112233",
+        scroll_sensitivity=1.0,
+        scroll_reverse=False,
+    )
+    master = MasterController(cfg, on_log=lambda _m: None, on_state_changed=lambda: None)
+
+    # Standard 1.0x
+    assert master.transform_scroll_delta(-120, horiz=False) == -120
+    assert master.transform_scroll_delta(24, horiz=True) == 24
+
+    # High sensitivity 2.5x + Reverse / Natural scroll
+    master.update_scroll_settings(2.5, reverse=True, persist=False)
+    assert master.transform_scroll_delta(-20, horiz=False) == 50
+    assert master.transform_scroll_delta(12, horiz=True) == -30
+
+    # Low sensitivity 0.4x fractional accumulation on fine touchpad deltas
+    master.update_scroll_settings(0.4, reverse=False, persist=False)
+    # 2 * 0.4 = 0.8 -> emits 0 (rem=0.8), next 2 * 0.4 = 0.8 -> 1.6 -> emits 1 (rem=0.6)
+    assert master.transform_scroll_delta(2, horiz=False) == 0
+    assert master.transform_scroll_delta(2, horiz=False) == 1
+
+    # Sign flip resets remainder cleanly
+    assert master.transform_scroll_delta(-5, horiz=False) == -2
+
+    # End-to-end _handle_remote_mouse_event sends transformed delta over encrypted TCP queue
+    master.update_scroll_settings(1.5, reverse=True, persist=False)
+    dummy_sess = ClientSession(
+        device_id="client-1",
+        name="C1",
+        ip="127.0.0.1",
+        udp_port=54547,
+        sock=None,  # type: ignore[arg-type]
+    )
+    master._sessions["client-1"] = dummy_sess
+    master._active_device_id = "client-1"
+    master._remote_x = 300
+    master._remote_y = 400
+
+    master._handle_remote_mouse_event({"kind": "wheel", "delta": -40, "horiz": False})
+    frame = dummy_sess.send_queue.get_nowait()
+    mtype, body = master._cipher.decrypt_tcp_body(frame[4:])
+    assert mtype == MSG_MOUSE_EVENT
+    ev = json.loads(body.decode("utf-8"))
+    assert ev["kind"] == "wheel"
+    assert ev["delta"] == 60
+    assert ev["x"] == 300 and ev["y"] == 400
+
+
+def test_no_python314_only_wintypes_hcursor():
+    import ast
+    win32_dir = ROOT / "win32"
+    for py_file in win32_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "HCURSOR":
+                pytest.fail(f"Found Python 3.14-only HCURSOR attribute in {py_file.name}")
+
+
+def test_multikey_3_and_4_key_shortcuts_suppressed_and_forwarded():
+    from win32.input_hook import (
+        KBDLLHOOKSTRUCT,
+        MasterInputHook,
+        WM_KEYDOWN,
+        WM_KEYUP,
+        WM_SYSKEYDOWN,
+    )
+
+    failsafe_hits = []
+    hook = MasterInputHook(
+        on_local_move=lambda *a: False,
+        on_remote_move=lambda *a: None,
+        on_remote_mouse_event=lambda *a: None,
+        on_remote_key_event=lambda *a: None,
+        on_failsafe=lambda: failsafe_hits.append(True),
+    )
+    hook._running = True
+
+    # Simulate stale Alt down from local mode before entering remote mode
+    st_alt = KBDLLHOOKSTRUCT(vkCode=0xA4, scanCode=0x38, flags=0, time=0, dwExtraInfo=0)
+    hook._kbd_proc(0, WM_SYSKEYDOWN, ctypes.addressof(st_alt))
+    assert 0xA4 in hook._held_alt_vks
+
+    # Entering remote mode clears stale local modifier state
+    hook.enter_remote_mode(500, 500)
+    assert not hook._held_alt_vks and not hook._held_ctrl_vks
+
+    # 3-key shortcut: Ctrl + Shift + Esc (Task Manager) must be suppressed on Master & sent to Client (NOT failsafe!)
+    seq_3key = [
+        (WM_KEYDOWN, 0xA2, 0x1D, 0),   # LCtrl down
+        (WM_KEYDOWN, 0xA0, 0x2A, 0),   # LShift down
+        (WM_KEYDOWN, 0x1B, 0x01, 0),   # Esc down
+        (WM_KEYUP, 0x1B, 0x01, 0x80),  # Esc up
+        (WM_KEYUP, 0xA0, 0x2A, 0x80),  # LShift up
+        (WM_KEYUP, 0xA2, 0x1D, 0x80),  # LCtrl up
+    ]
+    for wparam, vk, scan, flags in seq_3key:
+        st = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=scan, flags=flags, time=0, dwExtraInfo=0)
+        assert hook._kbd_proc(0, wparam, ctypes.addressof(st)) == 1
+
+    assert hook.is_remote_active is True
+    assert len(failsafe_hits) == 0
+
+    queued = []
+    while not hook._event_queue.empty():
+        queued.append(hook._event_queue.get_nowait())
+    assert len(queued) == 6
+    assert [ev[1]["vk"] for ev in queued] == [0xA2, 0xA0, 0x1B, 0x1B, 0xA0, 0xA2]
+
+    # 4-key shortcut: Win + Ctrl + Shift + S must also be suppressed & forwarded
+    seq_4key = [
+        (WM_KEYDOWN, 0x5B, 0x5B, 1),   # LWin down
+        (WM_KEYDOWN, 0xA2, 0x1D, 0),   # LCtrl down
+        (WM_KEYDOWN, 0xA0, 0x2A, 0),   # LShift down
+        (WM_KEYDOWN, 0x53, 0x1F, 0),   # S down
+        (WM_KEYUP, 0x53, 0x1F, 0x80),
+        (WM_KEYUP, 0xA0, 0x2A, 0x80),
+        (WM_KEYUP, 0xA2, 0x1D, 0x80),
+        (WM_KEYUP, 0x5B, 0x5B, 0x81),
+    ]
+    for wparam, vk, scan, flags in seq_4key:
+        st = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=scan, flags=flags, time=0, dwExtraInfo=0)
+        assert hook._kbd_proc(0, wparam, ctypes.addressof(st)) == 1
+
+    queued4 = []
+    while not hook._event_queue.empty():
+        queued4.append(hook._event_queue.get_nowait())
+    assert len(queued4) == 8
+    assert [ev[1]["vk"] for ev in queued4] == [0x5B, 0xA2, 0xA0, 0x53, 0x53, 0xA0, 0xA2, 0x5B]
+
+    # Actual Ctrl + Alt + Esc triggers failsafe and suppresses Esc
+    for wparam, vk in ((WM_KEYDOWN, 0xA2), (WM_SYSKEYDOWN, 0xA4)):
+        st = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=0, flags=0, time=0, dwExtraInfo=0)
+        assert hook._kbd_proc(0, wparam, ctypes.addressof(st)) == 1
+    st_esc = KBDLLHOOKSTRUCT(vkCode=0x1B, scanCode=0x01, flags=0, time=0, dwExtraInfo=0)
+    assert hook._kbd_proc(0, WM_KEYDOWN, ctypes.addressof(st_esc)) == 1
+    assert hook.is_remote_active is False
+    kinds = []
+    while not hook._event_queue.empty():
+        kinds.append(hook._event_queue.get_nowait()[0])
+    assert "failsafe" in kinds
+
+
+def test_rshift_injector_clears_extended_flag():
+    from win32.input_inject import ClientInputInjector, KEYEVENTF_EXTENDEDKEY, LLKHF_EXTENDED
+
+    sent = []
+    inj = ClientInputInjector()
+    inj._send = sent.append  # type: ignore[method-assign]
+
+    # VK_RSHIFT (0xA1) with LLKHF_EXTENDED must NOT emit KEYEVENTF_EXTENDEDKEY
+    inj.send_key(0xA1, 0x36, LLKHF_EXTENDED, is_up=False)
+    assert len(sent) == 1
+    assert (sent[0].union.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == 0
+
+    # VK_LWIN (0x5B) with LLKHF_EXTENDED MUST emit KEYEVENTF_EXTENDEDKEY
+    inj.send_key(0x5B, 0x5B, LLKHF_EXTENDED, is_up=False)
+    assert len(sent) == 2
+    assert (sent[1].union.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == KEYEVENTF_EXTENDEDKEY

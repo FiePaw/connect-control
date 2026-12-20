@@ -1,0 +1,453 @@
+"""Client Engine: LAN Master discovery, encrypted TCP/UDP receiver, input injection, and clipboard sync."""
+
+from __future__ import annotations
+
+import json
+import queue
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional
+
+from core.config import AppConfig
+from core.protocol import (
+    DISCOVERY_MAGIC,
+    MSG_CLIPBOARD_IMAGE,
+    MSG_CLIPBOARD_TEXT,
+    MSG_FOCUS_CHANGE,
+    MSG_HELLO,
+    MSG_HELLO_ACK,
+    MSG_KEY_EVENT,
+    MSG_MOUSE_EVENT,
+    MSG_PING,
+    MSG_PONG,
+    MSG_TOPOLOGY_UPDATE,
+    PacketCipher,
+    get_local_ip,
+    pin_fingerprint,
+    recv_tcp_packet,
+)
+from win32.clipboard import ClipboardSync, sha256_hex
+from win32.display import DisplayWatcher, MonitorInfo, get_monitors
+from win32.input_inject import ClientInputInjector
+
+
+@dataclass
+class DiscoveredMaster:
+    device_id: str
+    name: str
+    ip: str
+    tcp_port: int
+    monitor_count: int
+    pin_match: bool
+    last_seen: float
+
+
+class ClientController:
+    """Connects to a Master on LAN, reports all local displays, and injects mouse/keyboard/clipboard."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        on_log: Callable[[str], None],
+        on_state_changed: Callable[[], None],
+        on_masters_updated: Callable[[List[DiscoveredMaster]], None],
+    ) -> None:
+        self.config = config
+        self._on_log = on_log
+        self._on_state_changed = on_state_changed
+        self._on_masters_updated = on_masters_updated
+
+        self._cipher = PacketCipher(config.pin)
+        self.local_ip = get_local_ip()
+        self.monitors: List[MonitorInfo] = get_monitors()
+
+        self._injector = ClientInputInjector()
+        self._display_watcher = DisplayWatcher(self._handle_display_change)
+        self._clipboard = ClipboardSync(
+            on_local_text=self._handle_local_clipboard_text,
+            on_local_image=self._handle_local_clipboard_image,
+            enable_text=config.clipboard_text,
+            enable_images=config.clipboard_images,
+            max_bytes=config.clipboard_max_mb * 1024 * 1024,
+        )
+
+        self._running = False
+        self._connected = False
+        self._focused = False
+        self._master_name = ""
+        self._master_ip = ""
+        self._target_host: Optional[str] = None
+        self._target_port: int = config.tcp_port
+
+        self._sock: Optional[socket.socket] = None
+        self._udp_sock: Optional[socket.socket] = None
+        self._udp_port: int = config.udp_port
+        self._last_udp_seq: int = 0
+        self._send_queue: queue.Queue = queue.Queue(maxsize=256)
+
+        self._discovered_lock = threading.Lock()
+        self._discovered: Dict[str, DiscoveredMaster] = {}
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @property
+    def is_focused(self) -> bool:
+        return self._focused
+
+    @property
+    def master_info(self) -> str:
+        if self._connected:
+            return f"{self._master_name} ({self._master_ip})"
+        return ""
+
+    def update_clipboard_settings(self, text: bool, images: bool) -> None:
+        self.config.clipboard_text = text
+        self.config.clipboard_images = images
+        self._clipboard.enable_text = text
+        self._clipboard.enable_images = images
+        self.config.save()
+
+    def refresh_local_displays(self) -> List[MonitorInfo]:
+        self.monitors = get_monitors()
+        self.local_ip = get_local_ip()
+        if self._connected:
+            self._send_topology_update()
+        self._on_state_changed()
+        return self.monitors
+
+    def set_target_master(self, host: str, port: Optional[int] = None) -> None:
+        self._target_host = host.strip() if host else None
+        self._target_port = port or self.config.tcp_port
+        # Force reconnect if currently connected to a different host
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+    def start(self, manual_host: str = "") -> None:
+        if self._running:
+            return
+        self._cipher = PacketCipher(self.config.pin)
+        self.local_ip = get_local_ip()
+        self.monitors = get_monitors()
+        self._target_host = manual_host.strip() or (self.config.manual_host.strip() or None)
+        self._target_port = self.config.tcp_port
+
+        # Bind UDP receiver socket (prefer configured port, fallback to ephemeral if port busy on same PC)
+        self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._udp_sock.bind(("0.0.0.0", self.config.udp_port))
+            self._udp_port = self.config.udp_port
+        except OSError:
+            self._udp_sock.bind(("0.0.0.0", 0))
+            self._udp_port = self._udp_sock.getsockname()[1]
+        self._udp_sock.settimeout(0.5)
+
+        self._running = True
+        self._display_watcher.start()
+        self._clipboard.start()
+
+        threading.Thread(target=self._discovery_listen_loop, name="ClientDiscovery", daemon=True).start()
+        threading.Thread(target=self._udp_mouse_loop, name="ClientUDPMouse", daemon=True).start()
+        threading.Thread(target=self._connection_loop, name="ClientTCP", daemon=True).start()
+
+        self._log(
+            f"Client started ({len(self.monitors)} display(s) detected, UDP port {self._udp_port}). "
+            f"Listening for Master on LAN..."
+        )
+        self._on_state_changed()
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        self._connected = False
+        self._focused = False
+        self._injector.release_all_keys()
+        self._display_watcher.stop()
+        self._clipboard.stop()
+
+        if self._sock:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+
+        if self._udp_sock:
+            try:
+                self._udp_sock.close()
+            except Exception:
+                pass
+            self._udp_sock = None
+
+        self._log("Client stopped.")
+        self._on_state_changed()
+
+    # ---------------- Discovery ----------------
+
+    def _discovery_listen_loop(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("", self.config.discovery_port))
+        except OSError as exc:
+            self._log(f"Discovery port {self.config.discovery_port} busy ({exc}); manual IP still works.")
+            sock.close()
+            return
+        sock.settimeout(1.0)
+        my_pin_hash = pin_fingerprint(self.config.pin)
+
+        try:
+            while self._running:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                    msg = json.loads(data.decode("utf-8"))
+                    if msg.get("magic") != DISCOVERY_MAGIC or msg.get("role") != "master":
+                        continue
+                    dev_id = str(msg.get("device_id", addr[0]))
+                    item = DiscoveredMaster(
+                        device_id=dev_id,
+                        name=str(msg.get("name", addr[0])),
+                        ip=str(addr[0]),
+                        tcp_port=int(msg.get("tcp_port", self.config.tcp_port)),
+                        monitor_count=int(msg.get("monitor_count", 1)),
+                        pin_match=(msg.get("pin_hash") == my_pin_hash),
+                        last_seen=time.monotonic(),
+                    )
+                    with self._discovered_lock:
+                        self._discovered[dev_id] = item
+                        self._prune_and_notify_masters()
+                except socket.timeout:
+                    with self._discovered_lock:
+                        self._prune_and_notify_masters()
+                except Exception:
+                    continue
+        finally:
+            sock.close()
+
+    def _prune_and_notify_masters(self) -> None:
+        now = time.monotonic()
+        stale = [k for k, v in self._discovered.items() if now - v.last_seen > 8.0]
+        for k in stale:
+            del self._discovered[k]
+        self._on_masters_updated(list(self._discovered.values()))
+
+    # ---------------- TCP Connection & Control ----------------
+
+    def _resolve_target(self) -> Optional[tuple[str, int]]:
+        if self._target_host:
+            return (self._target_host, self._target_port)
+        if self.config.auto_connect:
+            with self._discovered_lock:
+                # Prefer a discovered Master with matching PIN
+                for m in self._discovered.values():
+                    if m.pin_match:
+                        return (m.ip, m.tcp_port)
+        return None
+
+    def _connection_loop(self) -> None:
+        while self._running:
+            target = self._resolve_target()
+            if not target:
+                time.sleep(0.8)
+                continue
+
+            host, port = target
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(4.0)
+            try:
+                sock.connect((host, port))
+                self._sock = sock
+                self._last_udp_seq = 0
+
+                # Send encrypted HELLO with full multi-monitor topology
+                hello = self._cipher.encrypt_tcp_json(
+                    MSG_HELLO,
+                    {
+                        "device_id": self.config.device_id,
+                        "name": self.config.device_name,
+                        "udp_port": self._udp_port,
+                        "monitors": [m.to_dict() for m in self.monitors],
+                    },
+                )
+                sock.sendall(hello)
+
+                mtype, ack_raw = recv_tcp_packet(sock, self._cipher)
+                if mtype != MSG_HELLO_ACK:
+                    raise ValueError("Invalid handshake reply")
+                ack = json.loads(ack_raw.decode("utf-8"))
+                if not ack.get("ok"):
+                    raise ValueError("Master rejected connection")
+
+                sock.settimeout(None)
+                self._connected = True
+                self._master_name = str(ack.get("master_name", host))
+                self._master_ip = host
+                self._drain_send_queue()
+
+                writer = threading.Thread(target=self._writer_loop, args=(sock,), name="ClientTCPWriter", daemon=True)
+                writer.start()
+
+                self._log(
+                    f"Connected to Master {self._master_name} ({host}:{port}) — "
+                    f"reported {len(self.monitors)} display(s)"
+                )
+                self._on_state_changed()
+
+                while self._running and self._connected:
+                    msg_type, body = recv_tcp_packet(sock, self._cipher)
+                    self._handle_master_message(msg_type, body)
+
+            except Exception as exc:
+                if self._connected:
+                    self._log(f"Disconnected from Master ({exc}). Reconnecting...")
+                else:
+                    self._log(f"Unable to connect to {host}:{port} ({exc}). Retrying...")
+            finally:
+                was_connected = self._connected
+                self._connected = False
+                self._focused = False
+                self._injector.release_all_keys()
+                self._enqueue_send(None)
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+                if was_connected:
+                    self._on_state_changed()
+
+            if self._running:
+                time.sleep(2.0)
+
+    def _drain_send_queue(self) -> None:
+        while not self._send_queue.empty():
+            try:
+                self._send_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _enqueue_send(self, frame: Optional[bytes]) -> None:
+        try:
+            self._send_queue.put_nowait(frame)
+        except queue.Full:
+            pass
+
+    def _writer_loop(self, sock: socket.socket) -> None:
+        while self._running and self._connected:
+            try:
+                frame = self._send_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if frame is None:
+                break
+            try:
+                sock.sendall(frame)
+            except Exception:
+                self._connected = False
+                break
+
+    def _handle_master_message(self, mtype: int, body: bytes) -> None:
+        if mtype == MSG_MOUSE_EVENT:
+            ev = json.loads(body.decode("utf-8"))
+            kind = ev.get("kind")
+            if kind == "btn":
+                self._injector.send_mouse_button(
+                    ev["btn"], bool(ev["down"]), x=ev.get("x"), y=ev.get("y")
+                )
+            elif kind == "wheel":
+                self._injector.send_mouse_wheel(int(ev["delta"]), horizontal=bool(ev.get("horiz", False)))
+        elif mtype == MSG_KEY_EVENT:
+            ev = json.loads(body.decode("utf-8"))
+            self._injector.send_key(
+                int(ev["vk"]), int(ev["scan"]), int(ev["flags"]), bool(ev["up"])
+            )
+        elif mtype == MSG_FOCUS_CHANGE:
+            ev = json.loads(body.decode("utf-8"))
+            active = bool(ev.get("active", False))
+            self._focused = active
+            if active:
+                self._injector.move_mouse_absolute(int(ev.get("x", 0)), int(ev.get("y", 0)))
+            else:
+                # Stuck-Key Guard whenever focus leaves this Client
+                self._injector.release_all_keys()
+            self._on_state_changed()
+        elif mtype == MSG_PING:
+            self._enqueue_send(self._cipher.encrypt_tcp_frame(MSG_PONG, body))
+        elif mtype == MSG_CLIPBOARD_TEXT:
+            if self.config.clipboard_text:
+                text = body.decode("utf-8", errors="replace")
+                if self._clipboard.apply_remote_text(text, sha256_hex(body)):
+                    self._log(f"Clipboard text received from Master ({len(text)} chars)")
+        elif mtype == MSG_CLIPBOARD_IMAGE:
+            if self.config.clipboard_images:
+                if self._clipboard.apply_remote_image(body, sha256_hex(body)):
+                    self._log(f"Clipboard image received from Master ({len(body) // 1024} KB)")
+
+    # ---------------- UDP Mouse Receiver ----------------
+
+    def _udp_mouse_loop(self) -> None:
+        while self._running and self._udp_sock:
+            try:
+                data, _addr = self._udp_sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                seq, x, y, _flags = self._cipher.decrypt_udp_mouse(data)
+                # Drop stale out-of-order Wi-Fi packets (handles uint32 wraparound cleanly)
+                diff = (seq - self._last_udp_seq) & 0xFFFFFFFF
+                if seq != 0 and (self._last_udp_seq == 0 or (0 < diff < 0x80000000)):
+                    self._last_udp_seq = seq
+                    self._injector.move_mouse_absolute(x, y)
+            except Exception:
+                continue
+
+    # ---------------- Displays & Clipboard ----------------
+
+    def _handle_display_change(self, monitors: List[MonitorInfo]) -> None:
+        self.monitors = monitors
+        self._log(f"Display configuration changed: {len(monitors)} monitor(s)")
+        self._send_topology_update()
+        self._on_state_changed()
+
+    def _send_topology_update(self) -> None:
+        if not self._connected:
+            return
+        frame = self._cipher.encrypt_tcp_json(
+            MSG_TOPOLOGY_UPDATE,
+            {"monitors": [m.to_dict() for m in self.monitors]},
+        )
+        self._enqueue_send(frame)
+
+    def _handle_local_clipboard_text(self, text: str, digest: str) -> None:
+        if not self._connected or not self.config.clipboard_text:
+            return
+        raw = text.encode("utf-8")
+        self._enqueue_send(self._cipher.encrypt_tcp_frame(MSG_CLIPBOARD_TEXT, raw))
+        self._log(f"Sent clipboard text to Master ({len(text)} chars)")
+
+    def _handle_local_clipboard_image(self, png_bytes: bytes, digest: str) -> None:
+        if not self._connected or not self.config.clipboard_images:
+            return
+        self._enqueue_send(self._cipher.encrypt_tcp_frame(MSG_CLIPBOARD_IMAGE, png_bytes))
+        self._log(f"Sent clipboard image to Master ({len(png_bytes) // 1024} KB)")
+
+    def _log(self, msg: str) -> None:
+        self._on_log(msg)

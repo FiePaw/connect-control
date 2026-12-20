@@ -1,0 +1,109 @@
+"""Persistent JSON configuration for connect-control."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import socket
+import sys
+import uuid
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Dict
+
+if getattr(sys, "frozen", False):
+    APP_DIR = Path(sys.executable).resolve().parent
+else:
+    APP_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = APP_DIR / "config.json"
+
+DEFAULT_DISCOVERY_PORT = 54545
+DEFAULT_TCP_PORT = 54546
+DEFAULT_UDP_PORT = 54547
+
+MIN_SCROLL_SENSITIVITY = 0.2
+MAX_SCROLL_SENSITIVITY = 4.0
+
+
+def clamp_scroll_sensitivity(value: float) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    return round(max(MIN_SCROLL_SENSITIVITY, min(MAX_SCROLL_SENSITIVITY, v)), 2)
+
+
+def _generate_pin() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def _default_device_id() -> str:
+    # Stable machine-derived ID using MAC node + hostname
+    host = socket.gethostname()
+    node = uuid.getnode()
+    return f"{host}-{node:012x}"
+
+
+@dataclass
+class AppConfig:
+    device_id: str = field(default_factory=_default_device_id)
+    device_name: str = field(default_factory=socket.gethostname)
+    mode: str = "master"  # "master" or "client"
+    pin: str = field(default_factory=_generate_pin)
+    discovery_port: int = DEFAULT_DISCOVERY_PORT
+    tcp_port: int = DEFAULT_TCP_PORT
+    udp_port: int = DEFAULT_UDP_PORT
+    manual_host: str = ""
+    auto_connect: bool = True
+    clipboard_text: bool = True
+    clipboard_images: bool = True
+    clipboard_max_mb: int = 10
+    scroll_sensitivity: float = 1.0
+    scroll_reverse: bool = False
+    # Maps device_id -> {"x": int, "y": int} offset on global virtual canvas
+    layouts: Dict[str, Dict[str, int]] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> "AppConfig":
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
+                filtered = {k: v for k, v in raw.items() if k in valid_keys}
+                cfg = cls(**filtered)
+                if not cfg.pin or len(str(cfg.pin)) < 4:
+                    cfg.pin = _generate_pin()
+                cfg.scroll_sensitivity = clamp_scroll_sensitivity(cfg.scroll_sensitivity)
+                cfg.scroll_reverse = bool(cfg.scroll_reverse)
+                return cfg
+            except Exception:
+                pass
+        cfg = cls()
+        cfg.save(path)
+        return cfg
+
+    def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
+        try:
+            self.scroll_sensitivity = clamp_scroll_sensitivity(self.scroll_sensitivity)
+            self.scroll_reverse = bool(self.scroll_reverse)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def regenerate_pin(self) -> str:
+        self.pin = _generate_pin()
+        self.save()
+        return self.pin
+
+    def set_layout(self, device_id: str, x: int, y: int) -> None:
+        self.layouts[device_id] = {"x": int(x), "y": int(y)}
+        self.save()
+
+    def get_layout(self, device_id: str) -> tuple[int, int] | None:
+        entry = self.layouts.get(device_id)
+        if entry and "x" in entry and "y" in entry:
+            return int(entry["x"]), int(entry["y"])
+        return None

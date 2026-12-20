@@ -49,4 +49,13 @@ build_exe.bat
 
 Hasil build tersedia di `dist\ConnectControl.exe`.
 
+### Rilis Otomatis (GitHub Actions)
+
+Repository ini dilengkapi workflow `.github/workflows/release.yml` yang otomatis menjalankan `pytest`, mem-build `ConnectControl.exe` (beserta file checksum `.sha256`), dan memublikasikannya ke GitHub Releases setiap kali Anda mendorong tag `v*`:
+
+```bat
+git tag v1.0.1
+git push origin v1.0.1
+```
+
 > **Catatan Windows Firewall & Admin:** Saat pertama kali dijalankan, izinkan akses di **Private Network** pada prompt Windows Firewall (port `54545–54547`). Jika perlu mengontrol jendela *Administrator* (seperti Task Manager) di Client atau saat Master sedang membuka aplikasi elevated, jalankan aplikasi *Run as Administrator* (atau gunakan `run_admin.bat`).

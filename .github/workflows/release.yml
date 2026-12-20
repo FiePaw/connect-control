@@ -1,0 +1,98 @@
+name: Build & Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Test, Build ConnectControl.exe & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies & build tools
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pyinstaller
+
+      - name: Run unit & integration tests
+        shell: pwsh
+        run: pytest -v
+
+      - name: Build standalone ConnectControl.exe
+        shell: cmd
+        run: build_exe.bat
+
+      - name: Generate SHA-256 checksum & verify artifact
+        shell: pwsh
+        run: |
+          $exe = "dist\ConnectControl.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected executable not found at $exe"
+          }
+          $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          "$hash  ConnectControl.exe" | Set-Content -Encoding ASCII "dist\ConnectControl.exe.sha256"
+          Write-Output "Built ConnectControl.exe ($sizeMb MB) | SHA-256: $hash"
+          "EXE_SIZE_MB=$sizeMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "EXE_SHA256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        id: artifact
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ConnectControl-windows-x64
+          path: |
+            dist/ConnectControl.exe
+            dist/ConnectControl.exe.sha256
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXE_SIZE_MB: ${{ steps.artifact.outputs.EXE_SIZE_MB }}
+          EXE_SHA256: ${{ steps.artifact.outputs.EXE_SHA256 }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $exe = "dist\ConnectControl.exe"
+          $shaFile = "dist\ConnectControl.exe.sha256"
+
+          $notes = @"
+          ## Connect Control $tag (Windows Standalone)
+
+          Aplikasi Windows native untuk menggerakkan mouse, keyboard, dan shared clipboard antar perangkat di jaringan Wi-Fi lokal (tanpa server/VPS), lengkap dengan deteksi multi-monitor penuh.
+
+          ### Verifikasi File
+          - **File:** ``ConnectControl.exe`` ($env:EXE_SIZE_MB MB)
+          - **SHA-256:** ``$env:EXE_SHA256``
+          "@
+          $notes | Set-Content -Encoding UTF8 "release_notes.md"
+
+          gh release view $tag >$null 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe $shaFile --clobber
+            gh release edit $tag --title "Connect Control $tag" --notes-file "release_notes.md"
+          } else {
+            gh release create $tag $exe $shaFile `
+              --title "Connect Control $tag" `
+              --notes-file "release_notes.md" `
+              --generate-notes
+          }

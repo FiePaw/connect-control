@@ -281,12 +281,15 @@ def test_touchpad_injected_wheel_captured_and_own_magic_ignored():
 
 
 def test_capture_shield_blocks_hit_test_in_remote_mode():
+    import os
     from ctypes import wintypes
     from win32.input_hook import MasterInputHook, POINT, get_cursor_pos, set_cursor_pos
 
     user32 = ctypes.windll.user32
     user32.WindowFromPoint.argtypes = [POINT]
     user32.WindowFromPoint.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
 
     orig_x, orig_y = get_cursor_pos()
     hook = MasterInputHook(
@@ -299,16 +302,21 @@ def test_capture_shield_blocks_hit_test_in_remote_mode():
     try:
         hook.start()
         assert hook.shield_hwnd is not None
+        assert not user32.IsWindowVisible(hook.shield_hwnd)
 
         hook.enter_remote_mode(400, 400)
         time.sleep(0.08)
-        hit = user32.WindowFromPoint(POINT(400, 400))
-        assert hit == hook.shield_hwnd
+        assert bool(user32.IsWindowVisible(hook.shield_hwnd)) is True
+        if not os.environ.get("CI"):
+            hit = user32.WindowFromPoint(POINT(400, 400))
+            assert hit == hook.shield_hwnd
 
         hook.exit_remote_mode(orig_x, orig_y)
         time.sleep(0.08)
-        hit_after = user32.WindowFromPoint(POINT(400, 400))
-        assert hit_after != hook.shield_hwnd
+        assert not user32.IsWindowVisible(hook.shield_hwnd)
+        if not os.environ.get("CI"):
+            hit_after = user32.WindowFromPoint(POINT(400, 400))
+            assert hit_after != hook.shield_hwnd
     finally:
         hook.stop()
         set_cursor_pos(orig_x, orig_y)

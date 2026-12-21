@@ -728,6 +728,12 @@ def test_window_cast_park_capture_and_restore():
 def test_loopback_window_cast_stream_and_client_recall():
     if not HAS_PIL:
         pytest.skip("Pillow not installed")
+    try:
+        import tkinter as tk
+        _probe = tk.Tk()
+        _probe.destroy()
+    except Exception as exc:
+        pytest.skip(f"Tkinter unavailable in runner environment: {exc}")
     import tkinter as tk
     from core.network_client import ClientController
     from core.network_master import MasterController

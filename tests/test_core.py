@@ -645,6 +645,7 @@ def test_window_cast_hotkeys_in_input_hook():
         on_failsafe=lambda: None,
         on_hotkey_cast_window=lambda: cast_hits.append(True),
         on_hotkey_recall_windows=lambda: recall_hits.append(True),
+        game_cursor_lock_guard=False,
     )
     hook._running = True
 

@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
+from cryptography.exceptions import InvalidTag
+
 from core.config import AppConfig
 from core.protocol import (
     DISCOVERY_MAGIC,
@@ -42,6 +44,7 @@ class DiscoveredMaster:
     monitor_count: int
     pin_match: bool
     last_seen: float
+    pin_hash: str = ""
 
 
 class ClientController:
@@ -86,6 +89,7 @@ class ClientController:
         self._udp_port: int = config.udp_port
         self._last_udp_seq: int = 0
         self._send_queue: queue.Queue = queue.Queue(maxsize=256)
+        self._reconnect_event = threading.Event()
 
         self._discovered_lock = threading.Lock()
         self._discovered: Dict[str, DiscoveredMaster] = {}
@@ -115,6 +119,27 @@ class ClientController:
         self._clipboard.enable_images = images
         self.config.save()
 
+    def update_pin(self, pin: str) -> None:
+        """Apply a new Pairing PIN live without stopping/restarting the Client."""
+        clean = pin.strip()
+        if len(clean) < 4:
+            return
+        self.config.pin = clean
+        self._cipher = PacketCipher(clean)
+        my_pin_hash = pin_fingerprint(clean)
+        with self._discovered_lock:
+            for item in self._discovered.values():
+                if item.pin_hash:
+                    item.pin_match = item.pin_hash == my_pin_hash
+            self._prune_and_notify_masters()
+        # Wake up retry loop and reset active socket so handshake uses the new PIN immediately
+        self._reconnect_event.set()
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
     def refresh_local_displays(self) -> List[MonitorInfo]:
         self.monitors = get_monitors()
         self.local_ip = get_local_ip()
@@ -126,6 +151,9 @@ class ClientController:
     def set_target_master(self, host: str, port: Optional[int] = None) -> None:
         self._target_host = host.strip() if host else None
         self._target_port = port or self.config.tcp_port
+        # Ensure latest configured PIN cipher is active before reconnecting
+        self._cipher = PacketCipher(self.config.pin)
+        self._reconnect_event.set()
         # Force reconnect if currently connected to a different host
         if self._sock:
             try:
@@ -141,6 +169,7 @@ class ClientController:
         self.monitors = get_monitors()
         self._target_host = manual_host.strip() or (self.config.manual_host.strip() or None)
         self._target_port = self.config.tcp_port
+        self._reconnect_event.clear()
 
         # Bind UDP receiver socket (prefer configured port, fallback to ephemeral if port busy on same PC)
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -172,6 +201,7 @@ class ClientController:
         self._running = False
         self._connected = False
         self._focused = False
+        self._reconnect_event.set()
         self._injector.release_all_keys()
         self._display_watcher.stop()
         self._clipboard.stop()
@@ -209,7 +239,6 @@ class ClientController:
             sock.close()
             return
         sock.settimeout(1.0)
-        my_pin_hash = pin_fingerprint(self.config.pin)
 
         try:
             while self._running:
@@ -219,14 +248,17 @@ class ClientController:
                     if msg.get("magic") != DISCOVERY_MAGIC or msg.get("role") != "master":
                         continue
                     dev_id = str(msg.get("device_id", addr[0]))
+                    remote_pin_hash = str(msg.get("pin_hash", ""))
+                    my_pin_hash = pin_fingerprint(self.config.pin)
                     item = DiscoveredMaster(
                         device_id=dev_id,
                         name=str(msg.get("name", addr[0])),
                         ip=str(addr[0]),
                         tcp_port=int(msg.get("tcp_port", self.config.tcp_port)),
                         monitor_count=int(msg.get("monitor_count", 1)),
-                        pin_match=(msg.get("pin_hash") == my_pin_hash),
+                        pin_match=(remote_pin_hash == my_pin_hash),
                         last_seen=time.monotonic(),
+                        pin_hash=remote_pin_hash,
                     )
                     with self._discovered_lock:
                         self._discovered[dev_id] = item
@@ -261,22 +293,24 @@ class ClientController:
 
     def _connection_loop(self) -> None:
         while self._running:
+            self._reconnect_event.clear()
             target = self._resolve_target()
             if not target:
-                time.sleep(0.8)
+                self._reconnect_event.wait(timeout=0.8)
                 continue
 
             host, port = target
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(4.0)
+            cipher = self._cipher
             try:
                 sock.connect((host, port))
                 self._sock = sock
                 self._last_udp_seq = 0
 
                 # Send encrypted HELLO with full multi-monitor topology
-                hello = self._cipher.encrypt_tcp_json(
+                hello = cipher.encrypt_tcp_json(
                     MSG_HELLO,
                     {
                         "device_id": self.config.device_id,
@@ -287,7 +321,7 @@ class ClientController:
                 )
                 sock.sendall(hello)
 
-                mtype, ack_raw = recv_tcp_packet(sock, self._cipher)
+                mtype, ack_raw = recv_tcp_packet(sock, cipher)
                 if mtype != MSG_HELLO_ACK:
                     raise ValueError("Invalid handshake reply")
                 ack = json.loads(ack_raw.decode("utf-8"))
@@ -310,14 +344,21 @@ class ClientController:
                 self._on_state_changed()
 
                 while self._running and self._connected:
-                    msg_type, body = recv_tcp_packet(sock, self._cipher)
+                    msg_type, body = recv_tcp_packet(sock, cipher)
                     self._handle_master_message(msg_type, body)
 
             except Exception as exc:
-                if self._connected:
-                    self._log(f"Disconnected from Master ({exc}). Reconnecting...")
+                if not self._running:
+                    pass
+                elif self._connected:
+                    reason = str(exc) or type(exc).__name__
+                    self._log(f"Disconnected from Master ({reason}). Reconnecting...")
                 else:
-                    self._log(f"Unable to connect to {host}:{port} ({exc}). Retrying...")
+                    if isinstance(exc, InvalidTag) or isinstance(exc, ConnectionError):
+                        reason = "PIN mismatch or rejected by Master"
+                    else:
+                        reason = str(exc) or type(exc).__name__
+                    self._log(f"Unable to connect to {host}:{port} ({reason}). Retrying...")
             finally:
                 was_connected = self._connected
                 self._connected = False
@@ -333,7 +374,7 @@ class ClientController:
                     self._on_state_changed()
 
             if self._running:
-                time.sleep(2.0)
+                self._reconnect_event.wait(timeout=2.0)
 
     def _drain_send_queue(self) -> None:
         while not self._send_queue.empty():

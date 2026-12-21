@@ -504,3 +504,105 @@ def test_rshift_injector_clears_extended_flag():
     inj.send_key(0x5B, 0x5B, LLKHF_EXTENDED, is_up=False)
     assert len(sent) == 2
     assert (sent[1].union.ki.dwFlags & KEYEVENTF_EXTENDEDKEY) == KEYEVENTF_EXTENDEDKEY
+
+
+def test_live_pin_update_reconnects_without_restart_and_clear_mismatch_log():
+    from core.network_client import ClientController, DiscoveredMaster
+    from core.network_master import MasterController
+
+    tcp_port = _free_port()
+    udp_port = _free_port()
+    disc_port = _free_port()
+
+    m_cfg = AppConfig(
+        device_id="live-pin-master",
+        device_name="LIVE-PIN-MASTER",
+        mode="master",
+        pin="501298",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+    )
+    c_cfg = AppConfig(
+        device_id="live-pin-client",
+        device_name="LIVE-PIN-CLIENT",
+        mode="client",
+        pin="719800",  # Intentionally mismatched first
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        manual_host="127.0.0.1",
+    )
+
+    m_logs: list[str] = []
+    c_logs: list[str] = []
+    discovered_snapshots: list[list[DiscoveredMaster]] = []
+
+    master = MasterController(m_cfg, on_log=m_logs.append, on_state_changed=lambda: None)
+    client = ClientController(
+        c_cfg,
+        on_log=c_logs.append,
+        on_state_changed=lambda: None,
+        on_masters_updated=discovered_snapshots.append,
+    )
+
+    try:
+        master.start()
+        client.start(manual_host="127.0.0.1")
+
+        # Seed a discovered master entry with Master's real pin_hash to verify live PIN DIFF -> PIN OK flip
+        with client._discovered_lock:
+            client._discovered["live-pin-master"] = DiscoveredMaster(
+                device_id="live-pin-master",
+                name="LIVE-PIN-MASTER",
+                ip="127.0.0.1",
+                tcp_port=tcp_port,
+                monitor_count=1,
+                pin_match=False,
+                last_seen=time.monotonic(),
+                pin_hash=pin_fingerprint("501298"),
+            )
+
+        # Wait until at least one PIN mismatch rejection is logged on Master
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if any("PIN mismatch" in line for line in m_logs):
+                break
+            time.sleep(0.05)
+
+        assert not client.is_connected
+        assert any("AES-256-GCM auth failed" in line for line in m_logs), f"Unexpected master logs: {m_logs}"
+        assert all("()" not in line for line in m_logs), f"Found empty exception parens in logs: {m_logs}"
+
+        # Now update PIN live WITHOUT restarting Client!
+        client.update_pin("501298")
+        assert discovered_snapshots and any(m.pin_match for m in discovered_snapshots[-1])
+
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if client.is_connected and master.topology.get_device("live-pin-client") is not None:
+                break
+            time.sleep(0.05)
+
+        assert client.is_connected, f"Client failed to connect after live PIN update. Logs: {c_logs}"
+        assert master.topology.get_device("live-pin-client") is not None
+
+        # Also test Master live PIN update disconnects old session and accepts new PIN
+        master.update_pin("994411")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if master.topology.get_device("live-pin-client") is None:
+                break
+            time.sleep(0.05)
+        assert master.topology.get_device("live-pin-client") is None
+
+        client.update_pin("994411")
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if client.is_connected and master.topology.get_device("live-pin-client") is not None:
+                break
+            time.sleep(0.05)
+        assert client.is_connected
+    finally:
+        client.stop()
+        master.stop()

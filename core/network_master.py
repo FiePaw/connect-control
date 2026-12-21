@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
+from cryptography.exceptions import InvalidTag
+
 from core.config import AppConfig, clamp_scroll_sensitivity
 from core.protocol import (
     DISCOVERY_MAGIC,
@@ -130,6 +132,21 @@ class MasterController:
         self._clipboard.enable_text = text
         self._clipboard.enable_images = images
         self.config.save()
+
+    def update_pin(self, pin: str) -> None:
+        """Apply a new Pairing PIN live without restarting Master."""
+        clean = pin.strip()
+        if len(clean) < 4:
+            return
+        self.config.pin = clean
+        self._cipher = PacketCipher(clean)
+        # Disconnect any sessions authenticated with the previous PIN
+        with self._sessions_lock:
+            old_sessions = list(self._sessions.values())
+        for sess in old_sessions:
+            self._close_session(sess, notify=False)
+        if old_sessions:
+            self._on_state_changed()
 
     def update_scroll_settings(self, sensitivity: float, reverse: bool, persist: bool = True) -> None:
         """Apply touchpad/mouse scroll sensitivity and reverse direction live without restarting."""
@@ -387,7 +404,11 @@ class MasterController:
 
         except Exception as exc:
             if session is None:
-                self._log(f"Rejected/failed client {ip}: PIN mismatch or protocol error ({exc})")
+                if isinstance(exc, InvalidTag):
+                    reason = "PIN mismatch (AES-256-GCM auth failed)"
+                else:
+                    reason = str(exc) or type(exc).__name__
+                self._log(f"Rejected/failed client {ip}: {reason}")
             else:
                 self._log(f"Client disconnected: {session.name} ({ip})")
         finally:

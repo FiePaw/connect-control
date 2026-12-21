@@ -207,7 +207,7 @@ class ConnectControlApp:
         body.pack(side="top", fill="both", expand=True)
 
         # Left Scrollable Sidebar (prevents clipping on 580px+ heights or multiple clients)
-        self._sidebar_shell = tk.Frame(body, bg=BG_SIDEBAR, width=314)
+        self._sidebar_shell = tk.Frame(body, bg=BG_SIDEBAR, width=334)
         self._sidebar_shell.pack(side="left", fill="y")
         self._sidebar_shell.pack_propagate(False)
 
@@ -246,13 +246,31 @@ class ConnectControlApp:
 
         self._build_workspace(right_main)
 
+    def _sidebar_wrap_px(self, extra_pad: int = 72) -> int:
+        w = self._sidebar_canvas.winfo_width()
+        if w <= 1:
+            w = 320
+        return max(170, w - extra_pad)
+
+    def _update_sidebar_wraplengths(self) -> None:
+        wrap_card = self._sidebar_wrap_px(64)
+        wrap_box = self._sidebar_wrap_px(80)
+        for lbl, wl in (
+            (getattr(self, "_master_ip_hint_label", None), wrap_card),
+            (getattr(self, "_failsafe_label", None), wrap_box),
+            (getattr(self, "_empty_clients_label", None), wrap_card),
+            (getattr(self, "_empty_discovered_label", None), wrap_card),
+        ):
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(wraplength=wl)
+
     def _on_sidebar_configure(self, _event=None) -> None:
         self._sidebar_canvas.configure(scrollregion=self._sidebar_canvas.bbox("all"))
         req_h = self._sidebar_inner.winfo_reqheight()
         vis_h = self._sidebar_canvas.winfo_height()
         if req_h > vis_h > 1:
             if not self._sidebar_scroll.winfo_ismapped():
-                self._sidebar_scroll.pack(side="right", fill="y")
+                self._sidebar_scroll.pack(side="right", fill="y", before=self._sidebar_canvas)
         else:
             if self._sidebar_scroll.winfo_ismapped():
                 self._sidebar_scroll.pack_forget()
@@ -260,6 +278,7 @@ class ConnectControlApp:
 
     def _on_sidebar_canvas_resize(self, event) -> None:
         self._sidebar_canvas.itemconfigure(self._sidebar_win_id, width=event.width)
+        self._update_sidebar_wraplengths()
         self._on_sidebar_configure()
 
     def _is_in_sidebar(self, widget: tk.Widget | None) -> bool:
@@ -309,6 +328,7 @@ class ConnectControlApp:
         )
         name_entry.pack(fill="x", ipady=5, pady=(3, 8))
         name_entry.bind("<FocusOut>", lambda _e: self._save_basic_fields())
+        name_entry.bind("<Return>", lambda _e: self._save_basic_fields())
 
         # Pairing PIN (AES-256-GCM)
         pin_head = tk.Frame(card_net, bg=BG_CARD)
@@ -334,6 +354,7 @@ class ConnectControlApp:
         )
         self._pin_entry.pack(side="left", fill="x", expand=True, ipady=4)
         self._pin_entry.bind("<FocusOut>", lambda _e: self._save_basic_fields())
+        self._pin_entry.bind("<Return>", lambda _e: self._save_basic_fields())
 
         tk.Button(
             pin_row,
@@ -354,13 +375,17 @@ class ConnectControlApp:
         self._devices_list_frame.pack(fill="x")
 
         self._card_connect = self._make_card(parent, "CONNECT TO MASTER", **pad)
-        tk.Label(
+        self._master_ip_hint_label = tk.Label(
             self._card_connect,
             text="Master IP (leave empty for Wi-Fi auto-discover)",
             bg=BG_CARD,
             fg=TEXT_SECONDARY,
             font=("Segoe UI", 8),
-        ).pack(anchor="w")
+            anchor="w",
+            justify="left",
+            wraplength=256,
+        )
+        self._master_ip_hint_label.pack(fill="x", anchor="w")
 
         ip_row = tk.Frame(self._card_connect, bg=BG_CARD)
         ip_row.pack(fill="x", pady=(3, 8))
@@ -380,6 +405,7 @@ class ConnectControlApp:
         )
         ip_entry.pack(side="left", fill="x", expand=True, ipady=5)
         ip_entry.bind("<FocusOut>", lambda _e: self._save_basic_fields())
+        ip_entry.bind("<Return>", lambda _e: self._apply_manual_ip())
 
         tk.Button(
             ip_row,
@@ -522,16 +548,19 @@ class ConnectControlApp:
         )
         cb_img.pack(anchor="w", pady=(3, 8))
 
-        tk.Label(
+        self._failsafe_label = tk.Label(
             card_feat,
-            text="Failsafe Hotkey:  Ctrl + Alt + Esc\nReturns mouse & keyboard to Master immediately.",
+            text="Failsafe Hotkey: Ctrl + Alt + Esc\nReturns mouse & keyboard to Master immediately.",
             bg=BG_INPUT,
             fg=TEXT_SECONDARY,
             font=("Segoe UI", 8),
+            anchor="w",
             justify="left",
+            wraplength=244,
             padx=8,
             pady=6,
-        ).pack(fill="x")
+        )
+        self._failsafe_label.pack(fill="x")
 
     def _make_card(self, parent: tk.Widget, title: str, **pack_kw) -> tk.Frame:
         outer = tk.Frame(
@@ -732,7 +761,9 @@ class ConnectControlApp:
         name = self._name_var.get().strip()
         if name:
             self.config.device_name = name
+        old_pin = self.config.pin
         pin = self._pin_var.get().strip()
+        pin_changed = len(pin) >= 4 and pin != old_pin
         if len(pin) >= 4:
             self.config.pin = pin
         self.config.manual_host = self._manual_ip_var.get().strip()
@@ -740,10 +771,25 @@ class ConnectControlApp:
         self.config.scroll_reverse = bool(self._scroll_rev_var.get())
         self.config.save()
 
+        if pin_changed:
+            if self._client and self._client.is_running:
+                self._client.update_pin(pin)
+                self._append_log(f"Pairing PIN updated to {pin} (applied immediately, reconnecting...)")
+            elif self._master and self._master.is_running:
+                self._master.update_pin(pin)
+                self._append_log(f"Pairing PIN updated to {pin} (active immediately)")
+
     def _regenerate_pin(self) -> None:
         new_pin = self.config.regenerate_pin()
         self._pin_var.set(new_pin)
-        self._append_log(f"Generated new Pairing PIN: {new_pin} (restart service to apply if running)")
+        if self._master and self._master.is_running:
+            self._master.update_pin(new_pin)
+            self._append_log(f"Generated new Pairing PIN: {new_pin} (active immediately)")
+        elif self._client and self._client.is_running:
+            self._client.update_pin(new_pin)
+            self._append_log(f"Generated new Pairing PIN: {new_pin} (applied immediately)")
+        else:
+            self._append_log(f"Generated new Pairing PIN: {new_pin}")
 
     def _apply_manual_ip(self) -> None:
         self._save_basic_fields()
@@ -989,14 +1035,17 @@ class ConnectControlApp:
                         font=("Segoe UI", 8),
                     ).pack(anchor="w", pady=(2, 0))
             else:
-                tk.Label(
+                self._empty_clients_label = tk.Label(
                     self._devices_list_frame,
                     text="Start Master to accept Wi-Fi Clients.\nClients will automatically report all their monitors.",
                     bg=BG_CARD,
                     fg=TEXT_MUTED,
                     font=("Segoe UI", 8),
+                    anchor="w",
                     justify="left",
-                ).pack(anchor="w")
+                    wraplength=self._sidebar_wrap_px(64),
+                )
+                self._empty_clients_label.pack(fill="x", anchor="w")
         else:
             self._render_discovered_masters()
         self.root.after_idle(self._on_sidebar_configure)
@@ -1011,14 +1060,17 @@ class ConnectControlApp:
                 if (self._client and self._client.is_running)
                 else "Start Client to discover Masters on Wi-Fi."
             )
-            tk.Label(
+            self._empty_discovered_label = tk.Label(
                 self._discovered_frame,
                 text=msg,
                 bg=BG_CARD,
                 fg=TEXT_MUTED,
                 font=("Segoe UI", 8),
+                anchor="w",
                 justify="left",
-            ).pack(anchor="w")
+                wraplength=self._sidebar_wrap_px(64),
+            )
+            self._empty_discovered_label.pack(fill="x", anchor="w")
             return
 
         for m in self._discovered_masters:

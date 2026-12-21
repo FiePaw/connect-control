@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import io
 import time
 import tkinter as tk
@@ -118,12 +120,13 @@ class RemoteWindowViewer:
         init_h = max(200, min(1080, int(height))) + self.HEADER_HEIGHT
         self.win.geometry(f"{init_w}x{init_h}+{int(x)}+{int(y)}")
 
+        self._hwnd: int = 0
         self.win.update_idletasks()
         try:
-            hwnd = int(self.win.wm_frame(), 16)
-            apply_dark_titlebar(hwnd)
+            self._hwnd = int(self.win.wm_frame(), 16)
+            apply_dark_titlebar(self._hwnd)
         except Exception:
-            pass
+            self._hwnd = 0
 
         # Slim draggable status bar (drag across edge back to Master to recall!)
         header = tk.Frame(self.win, bg=BG_HEADER, height=self.HEADER_HEIGHT)
@@ -214,6 +217,50 @@ class RemoteWindowViewer:
 
         self.win.protocol("WM_DELETE_WINDOW", self._handle_wm_close)
         self._refresh_mode_badge()
+        self.bring_to_front()
+
+    def bring_to_front(self) -> None:
+        """Pop the viewer above all Client windows immediately without leaving it permanently topmost."""
+        if self._closed:
+            return
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.attributes("-topmost", True)
+            if self._hwnd:
+                user32 = ctypes.windll.user32
+                user32.SetWindowPos.argtypes = [
+                    wintypes.HWND, wintypes.HWND,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    wintypes.UINT,
+                ]
+                user32.SetWindowPos.restype = wintypes.BOOL
+                user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                user32.SetForegroundWindow.restype = wintypes.BOOL
+                # HWND_TOPMOST = -1, SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW = 0x0043
+                user32.SetWindowPos(
+                    wintypes.HWND(self._hwnd), wintypes.HWND(-1),
+                    0, 0, 0, 0, 0x0043,
+                )
+                user32.SetForegroundWindow(wintypes.HWND(self._hwnd))
+            self.win.after(250, self._release_topmost)
+        except Exception:
+            pass
+
+    def _release_topmost(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.win.attributes("-topmost", False)
+            if self._hwnd:
+                user32 = ctypes.windll.user32
+                # HWND_NOTOPMOST = -2, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE = 0x0013
+                user32.SetWindowPos(
+                    wintypes.HWND(self._hwnd), wintypes.HWND(-2),
+                    0, 0, 0, 0, 0x0013,
+                )
+        except Exception:
+            pass
 
     @property
     def is_control_active(self) -> bool:
@@ -528,6 +575,7 @@ class WindowViewerManager:
         if existing is not None:
             existing.move_to(int(info.get("x", 100)), int(info.get("y", 100)))
             existing.set_master_control_allowed(allow_ctrl)
+            existing.bring_to_front()
             return
         viewer = RemoteWindowViewer(
             parent=self._parent,

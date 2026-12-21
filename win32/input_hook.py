@@ -1,21 +1,27 @@
-"""Low-level Win32 input hooks (WH_MOUSE_LL + WH_KEYBOARD_LL) + Precision Touchpad & Focus Capture Shield for Master mode.
+"""Low-level Win32 input hooks (WH_MOUSE_LL + WH_KEYBOARD_LL), Game Cursor-Lock Guard, and Capture Shield for Master mode.
 
 Design goals:
 - Compatible with Python 3.9+ (avoids Python 3.14-only ctypes.wintypes attributes like HCURSOR).
 - Hook callbacks NEVER perform blocking I/O or lock contention (prevents Windows hook timeout).
 - Ignores ONLY our own injected events (dwExtraInfo == CC_INJECT_MAGIC), NOT Windows Precision Touchpad
   scroll/tap events (which Windows marks with LLMHF_INJECTED).
+- Automatic Game / 3D Cursor-Lock Guard on Master:
+  Detects when a foreground app (Minecraft, Roblox, FPS/3D games, Blender, VM/RDP) locks the mouse via:
+    1. Hidden cursor (GetCursorInfo: CURSOR_SHOWING == 0 or hCursor == NULL)
+    2. Cursor confinement (GetClipCursor smaller than Master's virtual desktop)
+    3. Repeated interior SetCursorPos recentering/warping
+    4. Exclusive Direct3D fullscreen (SHQueryUserNotificationState == QUNS_RUNNING_D3D_FULL_SCREEN, polled async)
+  While locked, Master bypasses edge-exit transitions, drag-cast probes, and Ctrl+Alt+W to keep
+  gameplay smooth and prevent accidental focus-steal to Client.
 - In REMOTE mode:
   1. Re-installs WH_KEYBOARD_LL / WH_MOUSE_LL at the head of Windows' LIFO hook chain so multi-key
      (3+ key) shortcuts are intercepted BEFORE any background utility/overlay hooks.
   2. Activates an invisible topmost Capture Shield (alpha=1/255, WS_EX_TOOLWINDOW) under the parked
-     Master cursor and saves Master's previous foreground window. This prevents Master's active apps
-     (including foreground Raw Input / DirectManipulation apps) from executing multi-key shortcuts or
-     touchpad scrolls, and restores focus to Master's previous window cleanly on return.
-- Tracks physical Left Mouse Button state for seamless Drag-Window-to-Client transitions.
+     Master cursor and saves Master's previous foreground window.
 - Built-in hotkeys:
   - Ctrl + Alt + Esc: Emergency failsafe (returns mouse & keyboard control to Master immediately).
-  - Ctrl + Alt + W: Send active Master window to Client (View-Only Extend).
+  - Ctrl + Alt + L: Toggle Manual Lock-to-Master (prevents cursor from leaving Master).
+  - Ctrl + Alt + W: Send active Master window to Client (disabled while game cursor-lock is active).
   - Ctrl + Alt + Shift + W: Recall all extended windows back to Master.
 """
 
@@ -25,13 +31,19 @@ import ctypes
 from ctypes import wintypes
 import queue
 import threading
+import time
 from typing import Callable, Optional, Set, Tuple
 
+from win32.display import RECT, get_virtual_screen_rect
 from win32.input_inject import CC_INJECT_MAGIC
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 gdi32 = ctypes.windll.gdi32
+try:
+    shell32 = ctypes.windll.shell32
+except Exception:
+    shell32 = None
 
 LRESULT = ctypes.c_ssize_t
 WPARAM = ctypes.c_size_t
@@ -69,6 +81,10 @@ WM_XBUTTONDOWN = 0x020B
 WM_XBUTTONUP = 0x020C
 WM_MOUSEHWHEEL = 0x020E
 
+# Cursor lock & fullscreen constants
+CURSOR_SHOWING = 0x00000001
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+
 # Capture shield window styles (invisible topmost tool window, hidden from taskbar & Alt+Tab)
 WS_POPUP = 0x80000000
 WS_EX_TOPMOST = 0x00000008
@@ -81,8 +97,9 @@ SWP_SHOWWINDOW = 0x0040
 SW_HIDE = 0
 BLACK_BRUSH = 4
 
-# Virtual keys for failsafe & window-cast hotkeys
+# Virtual keys for failsafe, lock, & window-cast hotkeys
 VK_ESCAPE = 0x1B
+VK_L = 0x4C
 VK_W = 0x57
 VK_SHIFT = 0x10
 VK_LSHIFT = 0xA0
@@ -97,6 +114,15 @@ VK_RMENU = 0xA5
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hCursor", wintypes.HANDLE),
+        ("ptScreenPos", POINT),
+    ]
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
@@ -221,6 +247,12 @@ user32.SetCursorPos.restype = wintypes.BOOL
 user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
 
+user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+user32.GetCursorInfo.restype = wintypes.BOOL
+
+user32.GetClipCursor.argtypes = [ctypes.POINTER(RECT)]
+user32.GetClipCursor.restype = wintypes.BOOL
+
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
 
@@ -248,6 +280,13 @@ gdi32.GetStockObject.restype = wintypes.HGDIOBJ
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
+if shell32 is not None:
+    try:
+        shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+    except Exception:
+        shell32 = None
+
 
 def get_cursor_pos() -> Tuple[int, int]:
     pt = POINT()
@@ -258,6 +297,67 @@ def get_cursor_pos() -> Tuple[int, int]:
 
 def set_cursor_pos(x: int, y: int) -> None:
     user32.SetCursorPos(int(x), int(y))
+
+
+def get_cursor_info() -> Tuple[bool, int, int]:
+    """Return (ok, flags, hcursor_int) via Win32 GetCursorInfo."""
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    if user32.GetCursorInfo(ctypes.byref(ci)):
+        return True, int(ci.flags), int(ci.hCursor or 0)
+    return False, CURSOR_SHOWING, 1
+
+
+def get_clip_cursor_rect() -> Optional[Tuple[int, int, int, int]]:
+    """Return current Windows ClipCursor rectangle (left, top, right, bottom) or None."""
+    r = RECT()
+    if user32.GetClipCursor(ctypes.byref(r)):
+        return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    return None
+
+
+def is_d3d_fullscreen_active() -> bool:
+    """Return True if an exclusive Direct3D fullscreen game/app is running (poll off-hook!)."""
+    if shell32 is None:
+        return False
+    try:
+        state = ctypes.c_int(0)
+        if shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0:
+            return int(state.value) == QUNS_RUNNING_D3D_FULL_SCREEN
+    except Exception:
+        pass
+    return False
+
+
+def is_cursor_confined_or_hidden(
+    virtual_rect: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[bool, str]:
+    """Fast (~25us) native check whether an application on Master has hidden or clipped the cursor.
+
+    Returns (is_locked, reason).
+    """
+    ok, flags, hcursor = get_cursor_info()
+    if ok and ((flags & CURSOR_SHOWING) == 0 or hcursor == 0):
+        return True, "hidden_cursor"
+
+    clip = get_clip_cursor_rect()
+    if clip is not None:
+        cl, ct, cr, cb = clip
+        if (cr - cl) > 0 and (cb - ct) > 0:
+            if virtual_rect is None:
+                vx, vy, vw, vh = get_virtual_screen_rect()
+                vr_l, vr_t, vr_r, vr_b = vx, vy, vx + vw, vy + vh
+            else:
+                vr_l, vr_t, vr_r, vr_b = virtual_rect
+            if (
+                cl > vr_l + 1
+                or ct > vr_t + 1
+                or cr < vr_r - 1
+                or cb < vr_b - 1
+            ):
+                return True, "clip_cursor"
+
+    return False, ""
 
 
 def _extract_signed_hiword(val: int) -> int:
@@ -294,9 +394,12 @@ def _force_foreground(hwnd: int) -> None:
 
 
 class MasterInputHook:
-    """Manages WH_MOUSE_LL, WH_KEYBOARD_LL, and an invisible Capture Shield on a dedicated thread."""
+    """Manages WH_MOUSE_LL, WH_KEYBOARD_LL, Game Cursor-Lock Guard, and Capture Shield on a dedicated thread."""
 
     SHIELD_SIZE = 120
+    _LOCK_POLL_INTERVAL = 0.05   # Refresh hidden/clip check at most every 50ms during interior motion
+    _WARP_WINDOW_SEC = 0.30      # 2+ interior SetCursorPos warps within 300ms triggers warp-lock
+    _WARP_LATCH_SEC = 0.45       # Hold warp-lock for 450ms after last detected game recenter
 
     def __init__(
         self,
@@ -309,6 +412,8 @@ class MasterInputHook:
         on_local_lbutton_up: Optional[Callable[[int, int], None]] = None,
         on_hotkey_cast_window: Optional[Callable[[], None]] = None,
         on_hotkey_recall_windows: Optional[Callable[[], None]] = None,
+        on_hotkey_toggle_lock: Optional[Callable[[], None]] = None,
+        game_cursor_lock_guard: bool = True,
     ) -> None:
         self._on_local_move = on_local_move
         self._on_remote_move = on_remote_move
@@ -319,6 +424,7 @@ class MasterInputHook:
         self._on_local_lbutton_up = on_local_lbutton_up
         self._on_hotkey_cast_window = on_hotkey_cast_window
         self._on_hotkey_recall_windows = on_hotkey_recall_windows
+        self._on_hotkey_toggle_lock = on_hotkey_toggle_lock
 
         self._remote_active = False
         self._park_x = 960
@@ -326,6 +432,18 @@ class MasterInputHook:
         self._last_local_x: Optional[int] = None
         self._last_local_y: Optional[int] = None
         self._physical_lmb_down = False
+
+        # Game / 3D Cursor-Lock Guard state
+        self._game_cursor_lock_guard = bool(game_cursor_lock_guard)
+        self._manual_lock_master = False
+        self._d3d_fullscreen_active = False
+        self._virtual_rect: Optional[Tuple[int, int, int, int]] = None
+        self._cached_os_locked = False
+        self._cached_os_reason = ""
+        self._last_lock_check_ts = 0.0
+        self._last_warp_ts = 0.0
+        self._warp_lock_until = 0.0
+        self._ignore_next_warp = False
 
         # Track held modifier VKs explicitly so multi-key state never desyncs
         self._held_ctrl_vks: Set[int] = set()
@@ -360,6 +478,69 @@ class MasterInputHook:
     def shield_hwnd(self) -> Optional[int]:
         return self._shield_hwnd
 
+    @property
+    def manual_lock_master(self) -> bool:
+        return self._manual_lock_master
+
+    @property
+    def game_cursor_lock_guard(self) -> bool:
+        return self._game_cursor_lock_guard
+
+    def set_game_cursor_lock_guard(self, enabled: bool) -> None:
+        self._game_cursor_lock_guard = bool(enabled)
+        if not self._game_cursor_lock_guard:
+            self._cached_os_locked = False
+            self._cached_os_reason = ""
+            self._warp_lock_until = 0.0
+
+    def set_manual_lock_master(self, locked: bool) -> None:
+        self._manual_lock_master = bool(locked)
+
+    def toggle_manual_lock_master(self) -> bool:
+        self._manual_lock_master = not self._manual_lock_master
+        return self._manual_lock_master
+
+    def set_d3d_fullscreen(self, active: bool) -> None:
+        self._d3d_fullscreen_active = bool(active)
+
+    def set_virtual_rect(self, left: int, top: int, right: int, bottom: int) -> None:
+        self._virtual_rect = (int(left), int(top), int(right), int(bottom))
+
+    def _record_interior_warp(self, prev_x: int, prev_y: int, cur_x: int, cur_y: int, now: float) -> bool:
+        """Detect external SetCursorPos recentering used by games (Minecraft/Roblox/3D engines)."""
+        vr = self._virtual_rect
+        if vr is None:
+            return False
+        vl, vt, vr_r, vr_b = vr
+        margin = 20
+        prev_inside = (vl + margin) < prev_x < (vr_r - margin) and (vt + margin) < prev_y < (vr_b - margin)
+        cur_inside = (vl + margin) < cur_x < (vr_r - margin) and (vt + margin) < cur_y < (vr_b - margin)
+        if prev_inside and cur_inside and (abs(cur_x - prev_x) + abs(cur_y - prev_y)) >= 6:
+            if (now - self._last_warp_ts) <= self._WARP_WINDOW_SEC:
+                self._warp_lock_until = now + self._WARP_LATCH_SEC
+                self._last_warp_ts = now
+                return True
+            self._last_warp_ts = now
+        return False
+
+    def is_cursor_locked(self, fresh: bool = False) -> Tuple[bool, str]:
+        """Return (is_locked, reason) indicating whether Master should stay locked and ignore edge switches."""
+        if self._manual_lock_master:
+            return True, "manual_lock"
+        if not self._game_cursor_lock_guard:
+            return False, ""
+        if self._d3d_fullscreen_active:
+            return True, "d3d_fullscreen"
+        now = time.monotonic()
+        if now < self._warp_lock_until:
+            return True, "cursor_warp"
+        if fresh or (now - self._last_lock_check_ts) >= self._LOCK_POLL_INTERVAL:
+            locked, reason = is_cursor_confined_or_hidden(self._virtual_rect)
+            self._cached_os_locked = locked
+            self._cached_os_reason = reason
+            self._last_lock_check_ts = now
+        return self._cached_os_locked, self._cached_os_reason
+
     def set_park_position(self, x: int, y: int) -> None:
         self._park_x = int(x)
         self._park_y = int(y)
@@ -384,6 +565,9 @@ class MasterInputHook:
         self._held_shift_vks.clear()
         self._last_local_x = int(restore_x)
         self._last_local_y = int(restore_y)
+        self._ignore_next_warp = True
+        self._warp_lock_until = 0.0
+        self._last_lock_check_ts = 0.0
         if self._shield_hwnd:
             user32.PostMessageW(wintypes.HWND(self._shield_hwnd), WM_APP_EXIT_REMOTE, 0, 0)
         set_cursor_pos(int(restore_x), int(restore_y))
@@ -393,8 +577,17 @@ class MasterInputHook:
             return
         self._running = True
         self._physical_lmb_down = False
+        self._cached_os_locked = False
+        self._cached_os_reason = ""
+        self._last_lock_check_ts = 0.0
+        self._warp_lock_until = 0.0
+        self._ignore_next_warp = True
         self._ready_event.clear()
         self._last_local_x, self._last_local_y = get_cursor_pos()
+
+        if self._virtual_rect is None:
+            vx, vy, vw, vh = get_virtual_screen_rect()
+            self._virtual_rect = (vx, vy, vx + vw, vy + vh)
 
         self._worker_thread = threading.Thread(target=self._worker_loop, name="HookWorker", daemon=True)
         self._worker_thread.start()
@@ -512,6 +705,9 @@ class MasterInputHook:
         elif kind == "hotkey_recall":
             if self._on_hotkey_recall_windows:
                 self._on_hotkey_recall_windows()
+        elif kind == "hotkey_toggle_lock":
+            if self._on_hotkey_toggle_lock:
+                self._on_hotkey_toggle_lock()
 
     def _reinstall_hooks_top(self) -> None:
         """Re-install low-level hooks at the head of Windows' LIFO hook chain (zero-gap swap)."""
@@ -682,16 +878,45 @@ class MasterInputHook:
 
                 if not self._remote_active:
                     if wParam == WM_LBUTTONDOWN:
-                        self._event_queue.put(("local_lbtn", (True, x, y)))
+                        locked, _ = self.is_cursor_locked(fresh=False)
+                        if not locked:
+                            self._event_queue.put(("local_lbtn", (True, x, y)))
                     elif wParam == WM_LBUTTONUP:
-                        self._event_queue.put(("local_lbtn", (False, x, y)))
+                        locked, _ = self.is_cursor_locked(fresh=False)
+                        if not locked:
+                            self._event_queue.put(("local_lbtn", (False, x, y)))
                     elif wParam == WM_MOUSEMOVE:
-                        lx = self._last_local_x if self._last_local_x is not None else x
-                        ly = self._last_local_y if self._last_local_y is not None else y
-                        dx = x - lx
-                        dy = y - ly
+                        now = time.monotonic()
+                        if self._hook_tid is not None:
+                            # Live Windows hook: use true OS cursor position prior to this move
+                            # so SetCursorPos recentering & edge clamping never corrupt dx/dy.
+                            cur_x, cur_y = get_cursor_pos()
+                            if self._ignore_next_warp:
+                                self._ignore_next_warp = False
+                            elif (
+                                self._game_cursor_lock_guard
+                                and self._last_local_x is not None
+                                and self._last_local_y is not None
+                            ):
+                                self._record_interior_warp(
+                                    self._last_local_x, self._last_local_y, cur_x, cur_y, now
+                                )
+                            dx = x - cur_x
+                            dy = y - cur_y
+                        else:
+                            lx = self._last_local_x if self._last_local_x is not None else x
+                            ly = self._last_local_y if self._last_local_y is not None else y
+                            dx = x - lx
+                            dy = y - ly
+
                         self._last_local_x = x
                         self._last_local_y = y
+
+                        # Fast bypass during games/mouse-lock: keep 1000Hz gaming polling zero-overhead
+                        locked, _ = self.is_cursor_locked(fresh=False)
+                        if locked:
+                            return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
                         if dx != 0 or dy != 0:
                             if self._on_local_move(x, y, dx, dy):
                                 return 1  # Switched to remote! Suppress local move.
@@ -785,16 +1010,24 @@ class MasterInputHook:
                         self._event_queue.put(("failsafe", None))
                         return 1
 
+                # Manual Lock-to-Master toggle: Ctrl + Alt + L
+                if not is_up and vk == VK_L and self._held_ctrl_vks and self._held_alt_vks and not self._held_shift_vks:
+                    if self._on_hotkey_toggle_lock:
+                        self._event_queue.put(("hotkey_toggle_lock", None))
+                        return 1
+
                 # Window Cast Hotkeys:
                 # - Ctrl + Alt + Shift + W -> Recall all extended windows back to Master
-                # - Ctrl + Alt + W (when in local Master mode) -> Send active Master window to Client
+                # - Ctrl + Alt + W (when in local Master mode and NOT inside a mouse-locked game) -> Send active Master window to Client
                 if not is_up and vk == VK_W and self._held_ctrl_vks and self._held_alt_vks:
                     if self._held_shift_vks and self._on_hotkey_recall_windows:
                         self._event_queue.put(("hotkey_recall", None))
                         return 1
                     if not self._held_shift_vks and not self._remote_active and self._on_hotkey_cast_window:
-                        self._event_queue.put(("hotkey_cast", None))
-                        return 1
+                        locked, _ = self.is_cursor_locked(fresh=True)
+                        if not locked:
+                            self._event_queue.put(("hotkey_cast", None))
+                            return 1
 
                 if self._remote_active:
                     self._event_queue.put(

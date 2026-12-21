@@ -707,6 +707,20 @@ class ConnectControlApp:
             command=self._on_scroll_reverse_toggle,
         ).pack(anchor="w")
 
+        self._game_lock_var = tk.BooleanVar(value=bool(self.config.game_cursor_lock_guard))
+        tk.Checkbutton(
+            self._card_scroll,
+            text="Lock to Master in Games (Auto Cursor-Lock)",
+            variable=self._game_lock_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 8),
+            command=self._on_game_lock_toggle,
+        ).pack(anchor="w", pady=(6, 0))
+
         # --- Card 4: Shared Clipboard & Safety ---
         self._card_feat = self._make_card(parent, "SHARED CLIPBOARD & SAFETY", padx=14, pady=(12, 14))
         card_feat = self._card_feat
@@ -745,7 +759,7 @@ class ConnectControlApp:
 
         self._failsafe_label = tk.Label(
             card_feat,
-            text="Failsafe Hotkey: Ctrl + Alt + Esc\nReturns mouse & keyboard to Master immediately.",
+            text="Failsafe: Ctrl + Alt + Esc (Return to Master)\nLock Master: Ctrl + Alt + L (Toggle Game Lock)",
             bg=BG_INPUT,
             fg=TEXT_SECONDARY,
             font=("Segoe UI", 8),
@@ -1050,6 +1064,15 @@ class ConnectControlApp:
         mode_lbl = "Reverse / Natural" if rev else "Standard"
         self._append_log(f"Scroll direction set to {mode_lbl}")
 
+    def _on_game_lock_toggle(self) -> None:
+        enabled = bool(self._game_lock_var.get())
+        if self._master:
+            self._master.update_game_cursor_lock_guard(enabled)
+        else:
+            self.config.game_cursor_lock_guard = enabled
+            self.config.save()
+        self._append_log(f"Game Cursor-Lock Guard {'enabled' if enabled else 'disabled'}")
+
     def _on_window_cast_toggle(self) -> None:
         enabled = bool(self._win_cast_var.get())
         allow_ctrl = bool(self._win_ctrl_var.get())
@@ -1286,9 +1309,13 @@ class ConnectControlApp:
             active_name = active_dev.name if active_dev else "Master"
             client_count = max(0, len(devices) - 1)
 
-            self._status_dot.configure(fg=ACCENT_GREEN)
+            locked, lock_reason = self._master.get_cursor_lock_status()
+            lock_suffix = ""
+            if locked:
+                lock_suffix = " • Manual Lock" if lock_reason == "manual_lock" else " • Game Lock"
+            self._status_dot.configure(fg=ACCENT_AMBER if locked else ACCENT_GREEN)
             self._status_label.configure(
-                text=f"Master Active • {client_count} Client(s) • Focus: {active_name}",
+                text=f"Master Active • {client_count} Client(s) • Focus: {active_name}{lock_suffix}",
                 fg=TEXT_PRIMARY,
             )
             self.canvas.set_devices(devices, active_id)

@@ -49,8 +49,8 @@ from core.protocol import (
 from core.topology import TopologyManager
 from win32.audio import AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, MasterAudioStreamer
 from win32.clipboard import ClipboardSync, sha256_hex
-from win32.display import DisplayWatcher, MonitorInfo, get_monitors
-from win32.input_hook import MasterInputHook
+from win32.display import DisplayWatcher, MonitorInfo, get_monitors, get_virtual_screen_rect
+from win32.input_hook import MasterInputHook, is_d3d_fullscreen_active
 from win32.window_cast import (
     HAS_PIL as WINDOW_CAST_HAS_PIL,
     ParkedWindowState,
@@ -180,6 +180,7 @@ class MasterController:
         self._udp_sender: Optional[socket.socket] = None
         self._threads: List[threading.Thread] = []
 
+        self._last_local_cursor_ui_ts: float = 0.0
         self._hook = MasterInputHook(
             on_local_move=self._handle_local_move,
             on_remote_move=self._handle_remote_move,
@@ -190,6 +191,8 @@ class MasterController:
             on_local_lbutton_up=self._handle_local_lbutton_up,
             on_hotkey_cast_window=self._handle_hotkey_cast_window,
             on_hotkey_recall_windows=self._handle_hotkey_recall_windows,
+            on_hotkey_toggle_lock=self._handle_hotkey_toggle_lock,
+            game_cursor_lock_guard=config.game_cursor_lock_guard,
         )
         self._display_watcher = DisplayWatcher(self._handle_local_display_change)
         self._clipboard = ClipboardSync(
@@ -265,6 +268,26 @@ class MasterController:
     def get_audio_status(self) -> str:
         return self._audio.get_status_summary()
 
+    def update_game_cursor_lock_guard(self, enabled: bool) -> None:
+        self.config.game_cursor_lock_guard = bool(enabled)
+        self._hook.set_game_cursor_lock_guard(bool(enabled))
+        self.config.save()
+        self._on_state_changed()
+
+    def toggle_manual_lock_master(self) -> bool:
+        locked = self._hook.toggle_manual_lock_master()
+        if locked and self._active_device_id != self.config.device_id:
+            self.force_return_to_master("Manual Lock-to-Master enabled")
+        self._on_state_changed()
+        return locked
+
+    def get_cursor_lock_status(self) -> Tuple[bool, str]:
+        return self._hook.is_cursor_locked(fresh=False)
+
+    def _sync_virtual_rect(self) -> None:
+        vx, vy, vw, vh = get_virtual_screen_rect()
+        self._hook.set_virtual_rect(vx, vy, vx + vw, vy + vh)
+
     def _sync_audio_targets(self) -> None:
         with self._sessions_lock:
             alive_ids = {cid for cid, s in self._sessions.items() if s.alive}
@@ -331,6 +354,7 @@ class MasterController:
         monitors = get_monitors()
         self.local_ip = get_local_ip()
         self.topology.update_master_monitors(monitors, name=self.config.device_name, ip=self.local_ip)
+        self._sync_virtual_rect()
         self._on_state_changed()
         return monitors
 
@@ -572,6 +596,16 @@ class MasterController:
         if not self._running:
             return
         self.recall_all_windows(reason="Hotkey Ctrl+Alt+Shift+W")
+
+    def _handle_hotkey_toggle_lock(self) -> None:
+        if not self._running:
+            return
+        locked = self.toggle_manual_lock_master()
+        self._log(
+            "Manual Lock-to-Master ON (cursor locked to Master)"
+            if locked
+            else "Manual Lock-to-Master OFF (edge switching resumed)"
+        )
 
     def cast_active_window_to_client(self, target_device_id: Optional[str] = None) -> Optional[ActiveWindowCast]:
         """Extend Master's active foreground window to a connected Client (Option A)."""
@@ -1089,6 +1123,11 @@ class MasterController:
     def _heartbeat_loop(self) -> None:
         while self._running:
             time.sleep(1.0)
+            if self.config.game_cursor_lock_guard:
+                try:
+                    self._hook.set_d3d_fullscreen(is_d3d_fullscreen_active())
+                except Exception:
+                    pass
             now = time.monotonic()
             ping_frame = self._cipher.encrypt_tcp_json(MSG_PING, {"t": int(now * 1000)})
             dead: List[ClientSession] = []
@@ -1113,7 +1152,15 @@ class MasterController:
         transition = self.topology.check_master_exit(x, y, dx, dy)
         if transition is None:
             if self._on_cursor_update:
-                self._on_cursor_update(self.config.device_id, x, y)
+                now = time.monotonic()
+                if (now - self._last_local_cursor_ui_ts) >= 0.033:
+                    self._last_local_cursor_ui_ts = now
+                    self._on_cursor_update(self.config.device_id, x, y)
+            return False
+
+        # Fresh check right at the boundary prevents game mouse-lock (Minecraft/Roblox) from leaking to Client
+        locked, _ = self._hook.is_cursor_locked(fresh=True)
+        if locked:
             return False
 
         target_id, tx, ty = transition

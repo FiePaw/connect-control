@@ -102,6 +102,7 @@ class AppConfig:
     clipboard_max_mb: int = 10
     scroll_sensitivity: float = 1.0
     scroll_reverse: bool = False
+    game_cursor_lock_guard: bool = True
     window_cast_enabled: bool = True
     window_cast_allow_control: bool = True
     window_cast_fps: int = 20
@@ -124,6 +125,7 @@ class AppConfig:
                     cfg.pin = _generate_pin()
                 cfg.scroll_sensitivity = clamp_scroll_sensitivity(cfg.scroll_sensitivity)
                 cfg.scroll_reverse = bool(cfg.scroll_reverse)
+                cfg.game_cursor_lock_guard = bool(cfg.game_cursor_lock_guard)
                 cfg.window_cast_enabled = bool(cfg.window_cast_enabled)
                 cfg.window_cast_allow_control = bool(cfg.window_cast_allow_control)
                 cfg.window_cast_fps = clamp_cast_fps(cfg.window_cast_fps)
@@ -142,6 +144,7 @@ class AppConfig:
         try:
             self.scroll_sensitivity = clamp_scroll_sensitivity(self.scroll_sensitivity)
             self.scroll_reverse = bool(self.scroll_reverse)
+            self.game_cursor_lock_guard = bool(self.game_cursor_lock_guard)
             self.window_cast_enabled = bool(self.window_cast_enabled)
             self.window_cast_allow_control = bool(self.window_cast_allow_control)
             self.window_cast_fps = clamp_cast_fps(self.window_cast_fps)

@@ -828,7 +828,7 @@ def test_all_win32_calls_have_64bit_signatures():
     import ast
 
     win32_dir = ROOT / "win32"
-    dlls = {"user32", "kernel32", "gdi32", "shcore", "dwmapi", "ole32", "mmdevapi", "winmm"}
+    dlls = {"user32", "kernel32", "gdi32", "shcore", "dwmapi", "ole32", "mmdevapi", "winmm", "shell32"}
     missing: list[str] = []
 
     for py_file in sorted(win32_dir.glob("*.py")):
@@ -1107,3 +1107,55 @@ def test_loopback_interactive_window_control_mode_and_udp_audio():
         client.stop()
         master.stop()
         user32.DestroyWindow(hwnd)
+
+
+def test_game_cursor_lock_guard_config_and_hook_logic(tmp_path):
+    from win32.input_hook import KBDLLHOOKSTRUCT, MasterInputHook, WM_KEYDOWN, WM_SYSKEYDOWN
+
+    # 1. Config persistence
+    cfg_path = tmp_path / "lock_cfg.json"
+    cfg = AppConfig(game_cursor_lock_guard=False)
+    cfg.save(cfg_path)
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.game_cursor_lock_guard is False
+
+    # 2. Manual Lock-to-Master toggle via Ctrl + Alt + L
+    lock_toggles = []
+    cast_hits = []
+    hook = MasterInputHook(
+        on_local_move=lambda *a: False,
+        on_remote_move=lambda *a: None,
+        on_remote_mouse_event=lambda *a: None,
+        on_remote_key_event=lambda *a: None,
+        on_failsafe=lambda: None,
+        on_hotkey_cast_window=lambda: cast_hits.append(True),
+        on_hotkey_toggle_lock=lambda: lock_toggles.append(True),
+        game_cursor_lock_guard=True,
+    )
+    hook._running = True
+    hook.set_virtual_rect(0, 0, 1920, 1080)
+
+    # Press Ctrl + Alt + L (keep struct references alive so GC does not reuse memory)
+    st_ctrl = KBDLLHOOKSTRUCT(vkCode=0xA2, scanCode=0, flags=0, time=0, dwExtraInfo=0)
+    st_alt = KBDLLHOOKSTRUCT(vkCode=0xA4, scanCode=0, flags=0, time=0, dwExtraInfo=0)
+    st_l = KBDLLHOOKSTRUCT(vkCode=0x4C, scanCode=0x26, flags=0, time=0, dwExtraInfo=0)
+    hook._kbd_proc(0, WM_KEYDOWN, ctypes.addressof(st_ctrl))
+    hook._kbd_proc(0, WM_SYSKEYDOWN, ctypes.addressof(st_alt))
+    res_l = hook._kbd_proc(0, WM_KEYDOWN, ctypes.addressof(st_l))
+    assert res_l == 1
+    assert hook._event_queue.get_nowait()[0] == "hotkey_toggle_lock"
+
+    assert hook.manual_lock_master is False
+    assert hook.toggle_manual_lock_master() is True
+    assert hook.is_cursor_locked(fresh=False) == (True, "manual_lock")
+    assert hook.toggle_manual_lock_master() is False
+
+    # 3. D3D fullscreen lock bypass
+    hook.set_d3d_fullscreen(True)
+    assert hook.is_cursor_locked(fresh=False) == (True, "d3d_fullscreen")
+    hook.set_d3d_fullscreen(False)
+
+    # 4. Interior SetCursorPos warp detection (2 warps within 300ms triggers cursor_warp lock)
+    t0 = 100.0
+    assert hook._record_interior_warp(960, 540, 1000, 560, t0) is False
+    assert hook._record_interior_warp(960, 540, 990, 550, t0 + 0.05) is True

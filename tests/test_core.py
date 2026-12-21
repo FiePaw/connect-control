@@ -821,3 +821,39 @@ def test_loopback_window_cast_stream_and_client_recall():
             root.destroy()
         except Exception:
             pass
+
+
+def test_all_win32_calls_have_64bit_signatures():
+    import ast
+
+    win32_dir = ROOT / "win32"
+    dlls = {"user32", "kernel32", "gdi32", "shcore", "dwmapi"}
+    missing: list[str] = []
+
+    for py_file in sorted(win32_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        called: set[str] = set()
+        argtyped: set[str] = set()
+        restyped: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id in dlls:
+                    called.add(f"{node.func.value.id}.{node.func.attr}")
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Attribute) and target.attr in ("argtypes", "restype"):
+                        if isinstance(target.value, ast.Attribute) and isinstance(target.value.value, ast.Name):
+                            if target.value.value.id in dlls:
+                                key = f"{target.value.value.id}.{target.value.attr}"
+                                if target.attr == "argtypes":
+                                    argtyped.add(key)
+                                else:
+                                    restyped.add(key)
+
+        for fn in sorted(called - argtyped):
+            missing.append(f"{py_file.name}: missing argtypes for {fn}")
+        for fn in sorted(called - restyped):
+            missing.append(f"{py_file.name}: missing restype for {fn}")
+
+    assert not missing, "Missing 64-bit Win32 ctypes signatures:\n" + "\n".join(missing)

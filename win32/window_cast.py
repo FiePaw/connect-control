@@ -220,6 +220,16 @@ gdi32.GetDIBits.argtypes = [
 ]
 gdi32.GetDIBits.restype = ctypes.c_int
 
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
+
+if dwmapi is not None:
+    try:
+        dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        pass
+
 
 @dataclass
 class ParkedWindowState:

@@ -8,6 +8,10 @@ UDP mouse framing:
     [4B magic b"CCv1"][12B AES-GCM nonce][ciphertext + 16B tag]
     Plaintext: [4B uint32 seq][4B int32 x][4B int32 y][1B uint8 flags]
 
+UDP audio framing:
+    [4B magic b"CCa1"][12B AES-GCM nonce][ciphertext + 16B tag]
+    Plaintext: [4B uint32 seq][4B uint32 sample_rate][1B uint8 channels][PCM int16le bytes]
+
 Window frame payload (MSG_WINDOW_FRAME):
     [4B uint32 wid][2B uint16 width][2B uint16 height][1B uint8 fmt][image bytes]
 """
@@ -27,6 +31,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
 UDP_MAGIC = b"CCv1"
+UDP_AUDIO_MAGIC = b"CCa1"
 DISCOVERY_MAGIC = "CC_DISC_V1"
 _KDF_SALT = b"connect-control-lan-aes256gcm-v1"
 MAX_TCP_FRAME_BYTES = 24 * 1024 * 1024  # 24 MB safety cap
@@ -47,12 +52,15 @@ MSG_WINDOW_FRAME = 12
 MSG_WINDOW_STOP = 13
 MSG_WINDOW_MOVE = 14
 MSG_WINDOW_DRAG = 15
+MSG_WINDOW_INPUT = 16
+MSG_WINDOW_MODE = 17
 
 # Image format tags inside MSG_WINDOW_FRAME
 FRAME_FMT_JPEG = 1
 FRAME_FMT_PNG = 2
 
 _UDP_MOUSE_STRUCT = struct.Struct("!IiiB")
+_UDP_AUDIO_HEADER = struct.Struct("!IIB")
 _WINDOW_FRAME_HEADER = struct.Struct("!IHHB")
 
 
@@ -129,6 +137,25 @@ class PacketCipher:
         ct = packet[16:]
         plaintext = self._aesgcm.decrypt(nonce, ct, UDP_MAGIC)
         return _UDP_MOUSE_STRUCT.unpack(plaintext)
+
+    def encrypt_udp_audio(self, seq: int, sample_rate: int, channels: int, pcm: bytes) -> bytes:
+        nonce = os.urandom(12)
+        header = _UDP_AUDIO_HEADER.pack(
+            int(seq) & 0xFFFFFFFF,
+            int(sample_rate) & 0xFFFFFFFF,
+            int(channels) & 0xFF,
+        )
+        ct = self._aesgcm.encrypt(nonce, header + pcm, UDP_AUDIO_MAGIC)
+        return UDP_AUDIO_MAGIC + nonce + ct
+
+    def decrypt_udp_audio(self, packet: bytes) -> Tuple[int, int, int, bytes]:
+        if len(packet) <= 4 + 12 + 16 + _UDP_AUDIO_HEADER.size or not packet.startswith(UDP_AUDIO_MAGIC):
+            raise ValueError("Invalid UDP audio packet")
+        nonce = packet[4:16]
+        ct = packet[16:]
+        plaintext = self._aesgcm.decrypt(nonce, ct, UDP_AUDIO_MAGIC)
+        seq, sample_rate, channels = _UDP_AUDIO_HEADER.unpack_from(plaintext, 0)
+        return seq, sample_rate, channels, plaintext[_UDP_AUDIO_HEADER.size :]
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:

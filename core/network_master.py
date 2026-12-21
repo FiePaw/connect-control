@@ -1,4 +1,4 @@
-"""Master Engine: LAN discovery broadcaster, encrypted TCP/UDP server, input hook controller, clipboard relay, and Option-A Window Casting."""
+"""Master Engine: LAN discovery broadcaster, encrypted TCP/UDP server, input hook controller, clipboard relay, interactive Extended Windows, and WASAPI Audio streaming."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from cryptography.exceptions import InvalidTag
 
@@ -18,6 +18,7 @@ from core.config import (
     clamp_cast_fps,
     clamp_cast_quality,
     clamp_scroll_sensitivity,
+    normalize_audio_mode,
 )
 from core.protocol import (
     DISCOVERY_MAGIC,
@@ -34,6 +35,8 @@ from core.protocol import (
     MSG_TOPOLOGY_UPDATE,
     MSG_WINDOW_DRAG,
     MSG_WINDOW_FRAME,
+    MSG_WINDOW_INPUT,
+    MSG_WINDOW_MODE,
     MSG_WINDOW_MOVE,
     MSG_WINDOW_START,
     MSG_WINDOW_STOP,
@@ -44,6 +47,7 @@ from core.protocol import (
     recv_tcp_packet,
 )
 from core.topology import TopologyManager
+from win32.audio import AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, MasterAudioStreamer
 from win32.clipboard import ClipboardSync, sha256_hex
 from win32.display import DisplayWatcher, MonitorInfo, get_monitors
 from win32.input_hook import MasterInputHook
@@ -54,8 +58,9 @@ from win32.window_cast import (
     capture_window_jpeg,
     get_foreground_castable_window,
     get_window_at_point,
+    get_window_pid,
     get_window_rect,
-    get_window_title,
+    inject_window_input,
     is_window_alive,
     is_window_in_movesize,
     is_window_valid_for_cast,
@@ -73,10 +78,12 @@ class ClientSession:
     sock: socket.socket
     send_queue: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=512))
     udp_seq: int = 0
+    audio_seq: int = 0
     last_pong: float = field(default_factory=time.monotonic)
     last_ping_sent: float = 0.0
     latency_ms: float = 0.0
     alive: bool = True
+    replaced: bool = False
 
     def enqueue(self, frame: bytes) -> None:
         if not self.alive:
@@ -101,6 +108,7 @@ class ClientSession:
 class ActiveWindowCast:
     wid: int
     hwnd: int
+    pid: int
     title: str
     target_device_id: str
     parked: ParkedWindowState
@@ -109,10 +117,11 @@ class ActiveWindowCast:
     last_checksum: int = 0
     grab_dx: int = 180
     grab_dy: int = 18
+    last_input_hwnd: Optional[int] = None
 
 
 class MasterController:
-    """Runs the Master node: broadcasts presence, accepts Clients, routes mouse/keyboard/clipboard/window casts."""
+    """Runs the Master node: broadcasts presence, accepts Clients, routes input/clipboard/extended windows/audio."""
 
     def __init__(
         self,
@@ -190,6 +199,10 @@ class MasterController:
             enable_images=config.clipboard_images,
             max_bytes=config.clipboard_max_mb * 1024 * 1024,
         )
+        self._audio = MasterAudioStreamer(
+            on_audio_chunk=self._handle_audio_chunk,
+            on_log=self._log,
+        )
         atexit.register(self._atexit_restore_windows)
 
     @property
@@ -221,11 +234,46 @@ class MasterController:
         self._clipboard.enable_images = images
         self.config.save()
 
-    def update_window_cast_settings(self, enabled: bool) -> None:
+    def update_window_cast_settings(
+        self, enabled: bool, allow_control: Optional[bool] = None
+    ) -> None:
         self.config.window_cast_enabled = bool(enabled)
+        if allow_control is not None:
+            self.config.window_cast_allow_control = bool(allow_control)
         self.config.save()
+
         if not self.config.window_cast_enabled:
             self.recall_all_windows(reason="Window casting disabled")
+        elif allow_control is not None:
+            frame = self._cipher.encrypt_tcp_json(
+                MSG_WINDOW_MODE,
+                {"allow_control": bool(self.config.window_cast_allow_control)},
+            )
+            with self._sessions_lock:
+                for sess in self._sessions.values():
+                    if sess.alive:
+                        sess.enqueue(frame)
+
+    def update_audio_mode(self, mode: str) -> None:
+        clean = normalize_audio_mode(mode)
+        self.config.audio_mode = clean
+        self.config.save()
+        self._audio.set_mode(clean)
+        self._sync_audio_targets()
+        self._on_state_changed()
+
+    def get_audio_status(self) -> str:
+        return self._audio.get_status_summary()
+
+    def _sync_audio_targets(self) -> None:
+        with self._sessions_lock:
+            alive_ids = {cid for cid, s in self._sessions.items() if s.alive}
+        client_pids: Dict[str, Set[int]] = {}
+        with self._cast_lock:
+            for cast in self._cast_windows.values():
+                if cast.target_device_id in alive_ids and cast.pid > 0:
+                    client_pids.setdefault(cast.target_device_id, set()).add(cast.pid)
+        self._audio.set_targets(bool(alive_ids), client_pids)
 
     def update_pin(self, pin: str) -> None:
         """Apply a new Pairing PIN live without restarting Master."""
@@ -309,6 +357,8 @@ class MasterController:
         self._hook.start()
         self._display_watcher.start()
         self._clipboard.start()
+        self._audio.start(self.config.audio_mode)
+        self._sync_audio_targets()
 
         for target, name in (
             (self._accept_loop, "MasterTCPAccept"),
@@ -332,6 +382,7 @@ class MasterController:
         self.recall_all_windows(reason="Master stopped")
         self._running = False
         self._cast_wakeup.set()
+        self._audio.stop()
         self.force_return_to_master(reason="Master stopped")
 
         self._hook.stop()
@@ -403,7 +454,7 @@ class MasterController:
         cx, cy = dev.primary_center()
         self._switch_to_remote(device_id, cx, cy)
 
-    # ---------------- Extended Window Casting (Option A: View-Only on Client) ----------------
+    # ---------------- Extended Window Casting (Option A: Interactive or View-Only on Client) ----------------
 
     def get_cast_windows_snapshot(self) -> List[dict]:
         """Thread-safe list of currently extended windows for Master GUI rendering."""
@@ -417,6 +468,7 @@ class MasterController:
                 {
                     "wid": item.wid,
                     "hwnd": item.hwnd,
+                    "pid": item.pid,
                     "title": item.title,
                     "target_device_id": item.target_device_id,
                     "target_name": target_name,
@@ -522,7 +574,7 @@ class MasterController:
         self.recall_all_windows(reason="Hotkey Ctrl+Alt+Shift+W")
 
     def cast_active_window_to_client(self, target_device_id: Optional[str] = None) -> Optional[ActiveWindowCast]:
-        """Extend Master's active foreground window to a connected Client (Option A, View-Only)."""
+        """Extend Master's active foreground window to a connected Client (Option A)."""
         if not self._running:
             return None
         if not WINDOW_CAST_HAS_PIL:
@@ -562,7 +614,7 @@ class MasterController:
         grab_dx: int = 180,
         grab_dy: int = 18,
     ) -> Optional[ActiveWindowCast]:
-        """Park hwnd off-screen on Master (Option A) and stream it live view-only to target_device_id."""
+        """Park hwnd off-screen on Master (Option A) and stream it live to target_device_id."""
         if not WINDOW_CAST_HAS_PIL or not is_window_alive(hwnd):
             return None
 
@@ -577,6 +629,7 @@ class MasterController:
                     return existing
             slot_idx = len(self._cast_windows)
 
+        pid = get_window_pid(hwnd)
         parked = park_window_offscreen(hwnd, slot_index=slot_idx)
         if parked is None:
             return None
@@ -606,6 +659,7 @@ class MasterController:
             cast = ActiveWindowCast(
                 wid=wid,
                 hwnd=int(hwnd),
+                pid=pid,
                 title=parked.title,
                 target_device_id=target_device_id,
                 parked=parked,
@@ -627,6 +681,7 @@ class MasterController:
                 "x": int(vx),
                 "y": int(vy),
                 "dragging": bool(dragging),
+                "allow_control": bool(self.config.window_cast_allow_control),
             },
         )
         sess.enqueue(start_frame)
@@ -637,8 +692,10 @@ class MasterController:
             sess.enqueue(self._cipher.encrypt_tcp_frame(MSG_WINDOW_FRAME, payload))
 
         self._cast_wakeup.set()
+        self._sync_audio_targets()
         mode_note = "parked off Master" if parked.parked_offscreen else "mirrored (elevated window)"
-        self._log(f"Extended '{cast.title}' -> {sess.name} ({width}x{height}, {mode_note})")
+        ctrl_note = "interactive" if self.config.window_cast_allow_control else "view-only"
+        self._log(f"Extended '{cast.title}' -> {sess.name} ({width}x{height}, {ctrl_note}, {mode_note})")
         self._on_state_changed()
         return cast
 
@@ -659,6 +716,8 @@ class MasterController:
                 self._client_dragging_wid = None
         if cast is None:
             return False
+
+        self._sync_audio_targets()
 
         if notify_client:
             with self._sessions_lock:
@@ -748,7 +807,33 @@ class MasterController:
 
             elapsed = time.monotonic() - t0
             sleep_for = max(0.005, interval - elapsed)
-            time.sleep(sleep_for)
+            self._cast_wakeup.clear()
+            self._cast_wakeup.wait(timeout=sleep_for)
+
+    # ---------------- Audio Output Streaming (UDP AES-256-GCM) ----------------
+
+    def _handle_audio_chunk(self, target_device_id: Optional[str], pcm: bytes) -> None:
+        if not self._running or not self._udp_sender or not pcm:
+            return
+        with self._sessions_lock:
+            if target_device_id is None:
+                targets = [s for s in self._sessions.values() if s.alive]
+            else:
+                sess = self._sessions.get(target_device_id)
+                targets = [sess] if (sess and sess.alive) else []
+
+        for sess in targets:
+            self._send_udp_audio(sess, pcm)
+
+    def _send_udp_audio(self, sess: ClientSession, pcm: bytes) -> None:
+        if not self._udp_sender or not sess.alive:
+            return
+        sess.audio_seq += 1
+        pkt = self._cipher.encrypt_udp_audio(sess.audio_seq, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, pcm)
+        try:
+            self._udp_sender.sendto(pkt, (sess.ip, sess.udp_port))
+        except Exception:
+            pass
 
     # ---------------- Discovery & Networking ----------------
 
@@ -836,15 +921,25 @@ class MasterController:
                 sock=conn,
             )
 
+            replaced_prev = False
             with self._sessions_lock:
                 old = self._sessions.get(device_id)
                 if old:
+                    old.replaced = True
+                    replaced_prev = True
                     self._close_session(old, notify=False)
                 self._sessions[device_id] = session
 
             saved_layout = self.config.get_layout(device_id)
             self.topology.upsert_client(device_id, name, monitors, ip, saved_layout=saved_layout)
-            self._log(f"Client connected: {name} ({ip}) — {len(monitors)} display(s) detected")
+            self._sync_audio_targets()
+            if replaced_prev:
+                self._log(
+                    f"Client reconnected (replaced duplicate session): {name} ({ip}) — "
+                    f"ensure only one ConnectControl runs on that PC"
+                )
+            else:
+                self._log(f"Client connected: {name} ({ip}) — {len(monitors)} display(s) detected")
             self._on_state_changed()
 
             # Start dedicated TCP writer thread for this client
@@ -867,11 +962,11 @@ class MasterController:
                 else:
                     reason = str(exc) or type(exc).__name__
                 self._log(f"Rejected/failed client {ip}: {reason}")
-            else:
+            elif not session.replaced:
                 self._log(f"Client disconnected: {session.name} ({ip})")
         finally:
             if session is not None:
-                self._close_session(session, notify=True)
+                self._close_session(session, notify=(not session.replaced))
             else:
                 try:
                     conn.close()
@@ -909,17 +1004,25 @@ class MasterController:
         except Exception:
             pass
 
+        is_current = False
         with self._sessions_lock:
             if self._sessions.get(session.device_id) is session:
                 del self._sessions[session.device_id]
+                is_current = True
+
+        # If replaced by a newer session from the same device_id, leave the new session's topology intact
+        if session.replaced and not is_current:
+            return
 
         # Restore any Master windows that were extended to this disconnected Client
         self.recall_all_windows(reason=f"{session.name} disconnected", target_device_id=session.device_id)
+        self._sync_audio_targets()
 
-        self.topology.remove_client(session.device_id)
+        if not session.replaced:
+            self.topology.remove_client(session.device_id)
 
-        if self._active_device_id == session.device_id:
-            self.force_return_to_master(f"{session.name} disconnected")
+            if self._active_device_id == session.device_id:
+                self.force_return_to_master(f"{session.name} disconnected")
 
         if notify:
             self._on_state_changed()
@@ -955,6 +1058,19 @@ class MasterController:
                 self._client_dragging_wid = wid
             elif not dragging and self._client_dragging_wid == wid:
                 self._client_dragging_wid = None
+        elif mtype == MSG_WINDOW_INPUT:
+            if not self.config.window_cast_allow_control:
+                return
+            ev = json.loads(body.decode("utf-8"))
+            wid = int(ev.get("wid", 0))
+            with self._cast_lock:
+                cast = self._cast_windows.get(wid)
+            if cast is None or cast.target_device_id != session.device_id:
+                return
+            cast.last_input_hwnd = inject_window_input(cast.hwnd, ev, cast.last_input_hwnd)
+            # Wake capture loop immediately so user sees responsive UI feedback after clicks/typing
+            if ev.get("kind") != "move":
+                self._cast_wakeup.set()
         elif mtype == MSG_CLIPBOARD_TEXT:
             if self.config.clipboard_text:
                 text = body.decode("utf-8", errors="replace")

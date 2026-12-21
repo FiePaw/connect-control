@@ -11,10 +11,15 @@ from tkinter import ttk
 from typing import List, Optional
 
 from core.config import (
+    AUDIO_MODE_ALL,
+    AUDIO_MODE_EXTENDED,
+    AUDIO_MODE_OFF,
     AppConfig,
     MAX_SCROLL_SENSITIVITY,
     MIN_SCROLL_SENSITIVITY,
+    clamp_audio_volume,
     clamp_scroll_sensitivity,
+    normalize_audio_mode,
 )
 from core.network_client import ClientController, DiscoveredMaster
 from core.network_master import MasterController
@@ -82,6 +87,7 @@ class ConnectControlApp:
             self.root,
             on_user_close=self._on_viewer_closed_by_user,
             on_drag_state=self._on_viewer_drag_state,
+            on_window_input=self._on_viewer_window_input,
         )
 
         self._setup_styles()
@@ -270,6 +276,8 @@ class ConnectControlApp:
             (getattr(self, "_empty_clients_label", None), wrap_card),
             (getattr(self, "_empty_discovered_label", None), wrap_card),
             (getattr(self, "_cast_hint_label", None), wrap_card),
+            (getattr(self, "_audio_hint_label", None), wrap_card),
+            (getattr(self, "_client_audio_hint_label", None), wrap_card),
         ):
             if lbl is not None and lbl.winfo_exists():
                 lbl.configure(wraplength=wl)
@@ -441,11 +449,11 @@ class ConnectControlApp:
         self._discovered_frame = tk.Frame(self._card_connect, bg=BG_CARD)
         self._discovered_frame.pack(fill="x")
 
-        # --- Card 2b: Extended Windows (Option A View-Only on Client, Master mode) ---
-        self._card_cast = self._make_card(parent, "EXTENDED WINDOWS (VIEW-ONLY)", **pad)
+        # --- Card 2b: Extended Windows (Option A Interactive / View-Only on Client, Master mode) ---
+        self._card_cast = self._make_card(parent, "EXTENDED WINDOWS", **pad)
 
         self._win_cast_var = tk.BooleanVar(value=bool(self.config.window_cast_enabled and HAS_PIL))
-        cast_lbl = "Drag Windows to Client (View-Only)" if HAS_PIL else "Extend Windows (install Pillow)"
+        cast_lbl = "Drag Windows to Client Displays" if HAS_PIL else "Extend Windows (install Pillow)"
         tk.Checkbutton(
             self._card_cast,
             text=cast_lbl,
@@ -459,6 +467,21 @@ class ConnectControlApp:
             state="normal" if HAS_PIL else "disabled",
             command=self._on_window_cast_toggle,
         ).pack(anchor="w")
+
+        self._win_ctrl_var = tk.BooleanVar(value=bool(self.config.window_cast_allow_control))
+        tk.Checkbutton(
+            self._card_cast,
+            text="Allow Client to Control Window (Click/Type)",
+            variable=self._win_ctrl_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY if HAS_PIL else TEXT_MUTED,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 8),
+            state="normal" if HAS_PIL else "disabled",
+            command=self._on_window_control_toggle,
+        ).pack(anchor="w", pady=(2, 0))
 
         self._cast_hint_label = tk.Label(
             self._card_cast,
@@ -474,6 +497,134 @@ class ConnectControlApp:
 
         self._cast_list_frame = tk.Frame(self._card_cast, bg=BG_CARD)
         self._cast_list_frame.pack(fill="x")
+
+        # --- Card 2c: Audio Output to Client (Master mode) ---
+        self._card_audio_master = self._make_card(parent, "AUDIO OUTPUT TO CLIENT", **pad)
+
+        audio_head = tk.Frame(self._card_audio_master, bg=BG_CARD)
+        audio_head.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            audio_head,
+            text="Stream Source",
+            bg=BG_CARD,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+        self._audio_status_badge = tk.Label(
+            audio_head,
+            text="Off",
+            bg=BG_INPUT,
+            fg=TEXT_MUTED,
+            font=("Segoe UI Semibold", 7),
+            padx=7,
+            pady=2,
+        )
+        self._audio_status_badge.pack(side="right")
+
+        self._audio_mode_var = tk.StringVar(value=normalize_audio_mode(self.config.audio_mode))
+        for val, label in (
+            (AUDIO_MODE_OFF, "Off (Master speakers only)"),
+            (AUDIO_MODE_EXTENDED, "Extended Windows Only (per-app)"),
+            (AUDIO_MODE_ALL, "All Master Audio (system-wide)"),
+        ):
+            tk.Radiobutton(
+                self._card_audio_master,
+                text=label,
+                value=val,
+                variable=self._audio_mode_var,
+                bg=BG_CARD,
+                fg=TEXT_PRIMARY,
+                selectcolor=BG_INPUT,
+                activebackground=BG_CARD,
+                activeforeground=TEXT_PRIMARY,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+                command=self._on_audio_mode_change,
+            ).pack(anchor="w", pady=(1, 0))
+
+        self._audio_hint_label = tk.Label(
+            self._card_audio_master,
+            text="Low-latency 48 kHz encrypted UDP audio. Silent gaps use 0 KB/s.",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 7),
+            anchor="w",
+            justify="left",
+            wraplength=256,
+        )
+        self._audio_hint_label.pack(fill="x", anchor="w", pady=(5, 0))
+
+        # --- Card 2d: Master Audio Receiver (Client mode) ---
+        self._card_audio_client = self._make_card(parent, "MASTER AUDIO RECEIVER", **pad)
+
+        self._client_audio_var = tk.BooleanVar(value=bool(self.config.client_audio_enabled))
+        tk.Checkbutton(
+            self._card_audio_client,
+            text="Play Audio Streamed from Master",
+            variable=self._client_audio_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9),
+            command=self._on_client_audio_toggle,
+        ).pack(anchor="w")
+
+        vol_head = tk.Frame(self._card_audio_client, bg=BG_CARD)
+        vol_head.pack(fill="x", pady=(6, 0))
+        tk.Label(
+            vol_head,
+            text="Output Volume",
+            bg=BG_CARD,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
+        self._client_vol_var = tk.IntVar(value=clamp_audio_volume(self.config.client_audio_volume))
+        self._client_vol_badge = tk.Label(
+            vol_head,
+            text=f"{self._client_vol_var.get()}%",
+            bg=BG_INPUT,
+            fg=ACCENT_GREEN,
+            font=("Consolas", 9, "bold"),
+            padx=7,
+            pady=1,
+        )
+        self._client_vol_badge.pack(side="right")
+
+        self._client_vol_slider = tk.Scale(
+            self._card_audio_client,
+            from_=0,
+            to=100,
+            resolution=5,
+            orient="horizontal",
+            variable=self._client_vol_var,
+            showvalue=False,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            troughcolor=BG_INPUT,
+            activebackground=ACCENT_BLUE,
+            highlightthickness=0,
+            bd=0,
+            sliderlength=16,
+            cursor="hand2",
+            command=self._on_client_vol_move,
+        )
+        self._client_vol_slider.pack(fill="x", pady=(4, 0))
+        self._client_vol_slider.bind("<ButtonRelease-1>", self._on_client_vol_release)
+
+        self._client_audio_hint_label = tk.Label(
+            self._card_audio_client,
+            text="Select 'Extended Windows Only' or 'All Master Audio' on Master to stream sound here.",
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=("Segoe UI", 7),
+            anchor="w",
+            justify="left",
+            wraplength=256,
+        )
+        self._client_audio_hint_label.pack(fill="x", anchor="w", pady=(4, 0))
 
         # --- Card 3: Touchpad & Scroll Settings (Master mode) ---
         self._card_scroll = self._make_card(parent, "TOUCHPAD & SCROLL", **pad)
@@ -732,8 +883,10 @@ class ConnectControlApp:
             self._btn_mode_master.configure(bg=ACCENT_BLUE, fg="#FFFFFF")
             self._btn_mode_client.configure(bg=BG_INPUT, fg=TEXT_SECONDARY)
             self._card_connect.pack_forget()
+            self._card_audio_client.pack_forget()
             self._card_clients.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._card_cast.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
+            self._card_audio_master.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._card_scroll.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._btn_arrange.pack(side="right", padx=4)
             self.canvas.set_interactive(True)
@@ -747,8 +900,10 @@ class ConnectControlApp:
             self._btn_mode_master.configure(bg=BG_INPUT, fg=TEXT_SECONDARY)
             self._card_clients.pack_forget()
             self._card_cast.pack_forget()
+            self._card_audio_master.pack_forget()
             self._card_scroll.pack_forget()
             self._card_connect.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
+            self._card_audio_client.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._btn_arrange.pack_forget()
             self.canvas.set_interactive(False)
             self._canvas_title.configure(text="Client Local Displays (Auto-Reported to Master)")
@@ -787,6 +942,7 @@ class ConnectControlApp:
                     on_window_frame=self._enqueue_window_frame,
                     on_window_move=self._enqueue_window_move,
                     on_window_stop=self._enqueue_window_stop,
+                    on_window_mode=self._enqueue_window_mode,
                 )
                 self._client.start(manual_host=self._manual_ip_var.get())
         except Exception as exc:
@@ -896,12 +1052,72 @@ class ConnectControlApp:
 
     def _on_window_cast_toggle(self) -> None:
         enabled = bool(self._win_cast_var.get())
+        allow_ctrl = bool(self._win_ctrl_var.get())
         if self._master:
-            self._master.update_window_cast_settings(enabled)
+            self._master.update_window_cast_settings(enabled, allow_control=allow_ctrl)
         else:
             self.config.window_cast_enabled = enabled
+            self.config.window_cast_allow_control = allow_ctrl
             self.config.save()
-        self._append_log(f"Extended Windows (View-Only) {'enabled' if enabled else 'disabled'}")
+        self._append_log(f"Extended Windows {'enabled' if enabled else 'disabled'}")
+
+    def _on_window_control_toggle(self) -> None:
+        enabled = bool(self._win_cast_var.get())
+        allow_ctrl = bool(self._win_ctrl_var.get())
+        if self._master:
+            self._master.update_window_cast_settings(enabled, allow_control=allow_ctrl)
+        else:
+            self.config.window_cast_allow_control = allow_ctrl
+            self.config.save()
+        mode_lbl = "Interactive Control ON" if allow_ctrl else "View-Only (Locked)"
+        self._append_log(f"Extended Window mode: {mode_lbl}")
+
+    def _on_audio_mode_change(self) -> None:
+        mode = normalize_audio_mode(self._audio_mode_var.get())
+        if self._master:
+            self._master.update_audio_mode(mode)
+        else:
+            self.config.audio_mode = mode
+            self.config.save()
+        labels = {
+            AUDIO_MODE_OFF: "Off",
+            AUDIO_MODE_EXTENDED: "Extended Windows Only",
+            AUDIO_MODE_ALL: "All Master Audio",
+        }
+        self._append_log(f"Audio output to Client: {labels.get(mode, mode)}")
+        self._refresh_audio_badge()
+
+    def _on_client_audio_toggle(self) -> None:
+        enabled = bool(self._client_audio_var.get())
+        vol = clamp_audio_volume(self._client_vol_var.get())
+        if self._client:
+            self._client.update_audio_settings(enabled, vol, persist=True)
+        else:
+            self.config.client_audio_enabled = enabled
+            self.config.client_audio_volume = vol
+            self.config.save()
+        self._append_log(f"Client audio receiver {'unmuted' if enabled else 'muted'}")
+
+    def _on_client_vol_move(self, val: str) -> None:
+        vol = clamp_audio_volume(int(float(val)))
+        self._client_vol_badge.configure(text=f"{vol}%")
+        enabled = bool(self._client_audio_var.get())
+        if self._client:
+            self._client.update_audio_settings(enabled, vol, persist=False)
+        else:
+            self.config.client_audio_volume = vol
+
+    def _on_client_vol_release(self, _event=None) -> None:
+        vol = clamp_audio_volume(self._client_vol_var.get())
+        self._client_vol_badge.configure(text=f"{vol}%")
+        enabled = bool(self._client_audio_var.get())
+        if self._client:
+            self._client.update_audio_settings(enabled, vol, persist=True)
+        else:
+            self.config.client_audio_enabled = enabled
+            self.config.client_audio_volume = vol
+            self.config.save()
+        self._append_log(f"Client audio volume set to {vol}%")
 
     def _recall_single_window(self, wid: int) -> None:
         if self._master and self._master.is_running:
@@ -918,6 +1134,10 @@ class ConnectControlApp:
     def _on_viewer_drag_state(self, wid: int, dragging: bool) -> None:
         if self._client and self._client.is_running:
             self._client.notify_window_drag(wid, dragging)
+
+    def _on_viewer_window_input(self, wid: int, event: dict) -> None:
+        if self._client and self._client.is_running:
+            self._client.send_window_input(wid, event)
 
     def _on_clipboard_toggle(self) -> None:
         t = bool(self._clip_text_var.get())
@@ -996,6 +1216,9 @@ class ConnectControlApp:
     def _enqueue_window_stop(self, wid: int, _reason: str) -> None:
         self._ui_queue.put(("win_stop", wid))
 
+    def _enqueue_window_mode(self, allow_control: bool) -> None:
+        self._ui_queue.put(("win_mode", bool(allow_control)))
+
     def _poll_ui_queue(self) -> None:
         need_state = False
         latest_cursor = None
@@ -1023,6 +1246,8 @@ class ConnectControlApp:
             elif kind == "win_move":
                 wid, x, y = data
                 latest_moves[int(wid)] = (x, y)
+            elif kind == "win_mode":
+                self._viewer_mgr.set_master_control_allowed(bool(data))
             elif kind == "win_stop":
                 wid = int(data)
                 latest_frames.pop(wid, None)
@@ -1156,9 +1381,23 @@ class ConnectControlApp:
                 )
                 self._empty_clients_label.pack(fill="x", anchor="w")
             self._render_cast_windows_list()
+            self._refresh_audio_badge()
         else:
             self._render_discovered_masters()
         self.root.after_idle(self._on_sidebar_configure)
+
+    def _refresh_audio_badge(self) -> None:
+        if not hasattr(self, "_audio_status_badge"):
+            return
+        if self._master and self._master.is_running:
+            txt = self._master.get_audio_status()
+            active = txt.startswith("Streaming")
+            fg = ACCENT_GREEN if active else (ACCENT_AMBER if txt != "Off" else TEXT_MUTED)
+        else:
+            mode = normalize_audio_mode(self._audio_mode_var.get())
+            txt = "Off" if mode == AUDIO_MODE_OFF else "Ready"
+            fg = TEXT_MUTED if mode == AUDIO_MODE_OFF else TEXT_SECONDARY
+        self._audio_status_badge.configure(text=txt, fg=fg)
 
     def _render_cast_windows_list(self) -> None:
         for child in self._cast_list_frame.winfo_children():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
 import socket
 import sys
 import time
@@ -827,7 +828,7 @@ def test_all_win32_calls_have_64bit_signatures():
     import ast
 
     win32_dir = ROOT / "win32"
-    dlls = {"user32", "kernel32", "gdi32", "shcore", "dwmapi"}
+    dlls = {"user32", "kernel32", "gdi32", "shcore", "dwmapi", "ole32", "mmdevapi", "winmm"}
     missing: list[str] = []
 
     for py_file in sorted(win32_dir.glob("*.py")):
@@ -857,3 +858,252 @@ def test_all_win32_calls_have_64bit_signatures():
             missing.append(f"{py_file.name}: missing restype for {fn}")
 
     assert not missing, "Missing 64-bit Win32 ctypes signatures:\n" + "\n".join(missing)
+
+
+def test_udp_audio_protocol_and_pcm_dsp(tmp_path):
+    import array
+    from core.config import AUDIO_MODE_ALL, AUDIO_MODE_EXTENDED, AUDIO_MODE_OFF
+    from core.protocol import PacketCipher
+    from win32.audio import is_pcm_silent, mix_pcm_int16, scale_pcm_int16
+
+    # 1. Config persistence & clamping for audio + interactive window control
+    cfg_path = tmp_path / "audio_cfg.json"
+    cfg = AppConfig(
+        window_cast_allow_control=False,
+        audio_mode=AUDIO_MODE_EXTENDED,
+        client_audio_enabled=True,
+        client_audio_volume=150,
+    )
+    cfg.save(cfg_path)
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.window_cast_allow_control is False
+    assert loaded.audio_mode == AUDIO_MODE_EXTENDED
+    assert loaded.client_audio_volume == 100
+
+    cfg_bad = AppConfig(audio_mode="invalid_mode", client_audio_volume=-20)
+    cfg_bad.save(cfg_path)
+    loaded_bad = AppConfig.load(cfg_path)
+    assert loaded_bad.audio_mode == AUDIO_MODE_OFF
+    assert loaded_bad.client_audio_volume == 0
+
+    # 2. PCM silence detection, mixing with saturation, and volume scaling
+    silent = b"\x00" * 960
+    assert is_pcm_silent(silent) is True
+
+    a = array.array("h", [20000, -20000, 1000, -1000]).tobytes()
+    b = array.array("h", [20000, -20000, 500, -500]).tobytes()
+    assert is_pcm_silent(a) is False
+
+    mixed_bytes = mix_pcm_int16([a, b])
+    mixed = array.array("h")
+    mixed.frombytes(mixed_bytes)
+    assert list(mixed) == [32767, -32768, 1500, -1500]
+
+    half_bytes = scale_pcm_int16(a, 50)
+    half = array.array("h")
+    half.frombytes(half_bytes)
+    assert list(half) == [10000, -10000, 500, -500]
+    assert scale_pcm_int16(a, 0) == b"\x00" * len(a)
+
+    # 3. Encrypted UDP audio packet roundtrip & wrong-PIN rejection
+    c1 = PacketCipher("123456")
+    c2 = PacketCipher("999999")
+    pkt = c1.encrypt_udp_audio(seq=42, sample_rate=48000, channels=2, pcm=a)
+    seq, sr, ch, pcm_out = c1.decrypt_udp_audio(pkt)
+    assert (seq, sr, ch, pcm_out) == (42, 48000, 2, a)
+    with pytest.raises(Exception):
+        c2.decrypt_udp_audio(pkt)
+
+
+def test_offscreen_window_input_injection_and_pid():
+    from ctypes import wintypes
+    from win32.window_cast import get_window_pid, get_window_title, inject_window_input
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.CreateWindowExW(
+        0,
+        "EDIT",
+        "",
+        0x10000000 | 0x00C00000,  # WS_VISIBLE | WS_CAPTION
+        12000,
+        120,
+        320,
+        120,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert hwnd
+    try:
+        assert get_window_pid(hwnd) == os.getpid()
+
+        # Click inside and type "OK!" into the off-screen EDIT window
+        target = inject_window_input(
+            hwnd,
+            {"kind": "btn", "btn": "left", "down": True, "nx": 0.5, "ny": 0.5, "mods": 0},
+        )
+        inject_window_input(
+            hwnd,
+            {"kind": "btn", "btn": "left", "down": False, "nx": 0.5, "ny": 0.5, "mods": 0},
+            target,
+        )
+        for ch in "OK!":
+            inject_window_input(
+                hwnd,
+                {"kind": "key", "vk": ord(ch.upper()), "char": ch, "down": True, "mods": 0},
+                target,
+            )
+
+        # Pump messages for this thread's EDIT control
+        msg = wintypes.MSG()
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            while user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 1):
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            if get_window_title(hwnd) == "OK!":
+                break
+            time.sleep(0.01)
+
+        assert get_window_title(hwnd) == "OK!"
+    finally:
+        user32.DestroyWindow(hwnd)
+
+
+def test_loopback_interactive_window_control_mode_and_udp_audio():
+    if not HAS_PIL:
+        pytest.skip("Pillow not installed")
+    import array
+    from ctypes import wintypes
+    from core.network_client import ClientController
+    from core.network_master import MasterController
+    from win32.window_cast import get_window_title
+
+    tcp_port = _free_port()
+    udp_port = _free_port()
+    disc_port = _free_port()
+
+    m_cfg = AppConfig(
+        device_id="inter-master",
+        device_name="INTER-MASTER",
+        mode="master",
+        pin="667788",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        window_cast_enabled=True,
+        window_cast_allow_control=True,
+        audio_mode="off",
+    )
+    c_cfg = AppConfig(
+        device_id="inter-client",
+        device_name="INTER-CLIENT",
+        mode="client",
+        pin="667788",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        manual_host="127.0.0.1",
+        client_audio_enabled=False,  # Avoid emitting sound on test runner speakers while verifying UDP receipt
+    )
+
+    mode_updates: list[bool] = []
+    audio_received: list[bytes] = []
+
+    master = MasterController(m_cfg, on_log=lambda _m: None, on_state_changed=lambda: None)
+    client = ClientController(
+        c_cfg,
+        on_log=lambda _m: None,
+        on_state_changed=lambda: None,
+        on_masters_updated=lambda _m: None,
+        on_window_mode=mode_updates.append,
+        on_audio_packet=audio_received.append,
+    )
+
+    user32 = ctypes.windll.user32
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.PeekMessageW.restype = wintypes.BOOL
+
+    hwnd = user32.CreateWindowExW(
+        0,
+        "EDIT",
+        "",
+        0x10000000 | 0x00C00000,
+        160,
+        160,
+        320,
+        120,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert hwnd
+    try:
+        master.start()
+        client.start(manual_host="127.0.0.1")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if client.is_connected and master.topology.get_device("inter-client") is not None:
+                break
+            time.sleep(0.05)
+        assert client.is_connected
+
+        cast = master.cast_window_to_client(hwnd, "inter-client")
+        assert cast is not None
+        assert cast.pid == os.getpid()
+
+        # 1. Interactive input from Client -> Master injects into parked EDIT window
+        client.send_window_input(cast.wid, {"kind": "key", "vk": 0x48, "char": "H", "down": True, "mods": 0})
+        client.send_window_input(cast.wid, {"kind": "key", "vk": 0x49, "char": "i", "down": True, "mods": 0})
+
+        msg = wintypes.MSG()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            while user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 1):
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            if get_window_title(hwnd) == "Hi":
+                break
+            time.sleep(0.02)
+        assert get_window_title(hwnd) == "Hi"
+
+        # 2. Live control lock notification Master -> Client
+        master.update_window_cast_settings(True, allow_control=False)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if mode_updates and mode_updates[-1] is False:
+                break
+            time.sleep(0.02)
+        assert mode_updates and mode_updates[-1] is False
+
+        # 3. Encrypted UDP audio packet streaming Master -> Client
+        pcm_sample = array.array("h", [1200, -1200] * 240).tobytes()
+        master._handle_audio_chunk("inter-client", pcm_sample)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if audio_received:
+                break
+            time.sleep(0.02)
+        assert len(audio_received) == 1
+        assert audio_received[0] == pcm_sample
+    finally:
+        client.stop()
+        master.stop()
+        user32.DestroyWindow(hwnd)

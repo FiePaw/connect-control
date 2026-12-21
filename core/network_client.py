@@ -1,4 +1,4 @@
-"""Client Engine: LAN Master discovery, encrypted TCP/UDP receiver, input injection, clipboard sync, and view-only window viewer relay."""
+"""Client Engine: LAN Master discovery, encrypted TCP/UDP receiver, input injection, clipboard sync, interactive window viewer relay, and low-latency audio playback."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Set
 
 from cryptography.exceptions import InvalidTag
 
-from core.config import AppConfig
+from core.config import AppConfig, clamp_audio_volume
 from core.protocol import (
     DISCOVERY_MAGIC,
     MSG_CLIPBOARD_IMAGE,
@@ -27,15 +27,20 @@ from core.protocol import (
     MSG_TOPOLOGY_UPDATE,
     MSG_WINDOW_DRAG,
     MSG_WINDOW_FRAME,
+    MSG_WINDOW_INPUT,
+    MSG_WINDOW_MODE,
     MSG_WINDOW_MOVE,
     MSG_WINDOW_START,
     MSG_WINDOW_STOP,
     PacketCipher,
+    UDP_AUDIO_MAGIC,
+    UDP_MAGIC,
     get_local_ip,
     pin_fingerprint,
     recv_tcp_packet,
     unpack_window_frame,
 )
+from win32.audio import ClientAudioPlayer
 from win32.clipboard import ClipboardSync, sha256_hex
 from win32.display import DisplayWatcher, MonitorInfo, get_monitors
 from win32.input_inject import ClientInputInjector
@@ -54,7 +59,7 @@ class DiscoveredMaster:
 
 
 class ClientController:
-    """Connects to a Master on LAN, reports all local displays, injects input, and relays view-only Master window streams."""
+    """Connects to a Master on LAN, reports local displays, injects input, relays extended windows, and plays Master audio."""
 
     def __init__(
         self,
@@ -66,6 +71,8 @@ class ClientController:
         on_window_frame: Optional[Callable[[int, int, int, int, bytes], None]] = None,
         on_window_move: Optional[Callable[[int, int, int], None]] = None,
         on_window_stop: Optional[Callable[[int, str], None]] = None,
+        on_window_mode: Optional[Callable[[bool], None]] = None,
+        on_audio_packet: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         self.config = config
         self._on_log = on_log
@@ -75,6 +82,8 @@ class ClientController:
         self._on_window_frame = on_window_frame
         self._on_window_move = on_window_move
         self._on_window_stop = on_window_stop
+        self._on_window_mode = on_window_mode
+        self._on_audio_packet = on_audio_packet
 
         self._cipher = PacketCipher(config.pin)
         self.local_ip = get_local_ip()
@@ -89,6 +98,10 @@ class ClientController:
             enable_images=config.clipboard_images,
             max_bytes=config.clipboard_max_mb * 1024 * 1024,
         )
+        self._audio_player = ClientAudioPlayer(
+            enabled=config.client_audio_enabled,
+            volume=config.client_audio_volume,
+        )
 
         self._running = False
         self._connected = False
@@ -102,6 +115,7 @@ class ClientController:
         self._udp_sock: Optional[socket.socket] = None
         self._udp_port: int = config.udp_port
         self._last_udp_seq: int = 0
+        self._last_audio_seq: int = 0
         self._send_queue: queue.Queue = queue.Queue(maxsize=256)
         self._reconnect_event = threading.Event()
 
@@ -135,6 +149,14 @@ class ClientController:
         self._clipboard.enable_text = text
         self._clipboard.enable_images = images
         self.config.save()
+
+    def update_audio_settings(self, enabled: bool, volume: int, persist: bool = True) -> None:
+        vol = clamp_audio_volume(volume)
+        self.config.client_audio_enabled = bool(enabled)
+        self.config.client_audio_volume = vol
+        self._audio_player.set_settings(bool(enabled), vol)
+        if persist:
+            self.config.save()
 
     def update_pin(self, pin: str) -> None:
         """Apply a new Pairing PIN live without stopping/restarting the Client."""
@@ -198,6 +220,15 @@ class ClientController:
             )
             self._enqueue_send(frame)
 
+    def send_window_input(self, wid: int, event: dict) -> None:
+        """Forward interactive mouse, scroll, or keyboard input inside a Client viewer back to Master."""
+        if not self._connected:
+            return
+        payload = dict(event)
+        payload["wid"] = int(wid)
+        frame = self._cipher.encrypt_tcp_json(MSG_WINDOW_INPUT, payload)
+        self._enqueue_send(frame)
+
     def _close_all_remote_viewers(self, reason: str) -> None:
         with self._active_wids_lock:
             wids = list(self._active_wids)
@@ -229,9 +260,14 @@ class ClientController:
         self._running = True
         self._display_watcher.start()
         self._clipboard.start()
+        self._audio_player.set_settings(
+            self.config.client_audio_enabled,
+            self.config.client_audio_volume,
+        )
+        self._audio_player.start()
 
         threading.Thread(target=self._discovery_listen_loop, name="ClientDiscovery", daemon=True).start()
-        threading.Thread(target=self._udp_mouse_loop, name="ClientUDPMouse", daemon=True).start()
+        threading.Thread(target=self._udp_mouse_loop, name="ClientUDPReceiver", daemon=True).start()
         threading.Thread(target=self._connection_loop, name="ClientTCP", daemon=True).start()
 
         self._log(
@@ -248,6 +284,7 @@ class ClientController:
         self._focused = False
         self._reconnect_event.set()
         self._close_all_remote_viewers("Client stopped")
+        self._audio_player.stop()
         self._injector.release_all_keys()
         self._display_watcher.stop()
         self._clipboard.stop()
@@ -354,6 +391,7 @@ class ClientController:
                 sock.connect((host, port))
                 self._sock = sock
                 self._last_udp_seq = 0
+                self._last_audio_seq = 0
 
                 # Send encrypted HELLO with full multi-monitor topology
                 hello = cipher.encrypt_tcp_json(
@@ -482,7 +520,8 @@ class ClientController:
             wid = int(info["wid"])
             with self._active_wids_lock:
                 self._active_wids.add(wid)
-            self._log(f"Viewing Master window: '{info.get('title', 'Window')}' (View-Only)")
+            mode_txt = "Interactive" if info.get("allow_control", True) else "View-Only"
+            self._log(f"Extended Master window: '{info.get('title', 'Window')}' ({mode_txt})")
             if self._on_window_start:
                 self._on_window_start(info)
         elif mtype == MSG_WINDOW_FRAME:
@@ -493,6 +532,11 @@ class ClientController:
             ev = json.loads(body.decode("utf-8"))
             if self._on_window_move:
                 self._on_window_move(int(ev["wid"]), int(ev["x"]), int(ev["y"]))
+        elif mtype == MSG_WINDOW_MODE:
+            ev = json.loads(body.decode("utf-8"))
+            allow_ctrl = bool(ev.get("allow_control", True))
+            if self._on_window_mode:
+                self._on_window_mode(allow_ctrl)
         elif mtype == MSG_WINDOW_STOP:
             ev = json.loads(body.decode("utf-8"))
             wid = int(ev.get("wid", 0))
@@ -511,23 +555,32 @@ class ClientController:
                 if self._clipboard.apply_remote_image(body, sha256_hex(body)):
                     self._log(f"Clipboard image received from Master ({len(body) // 1024} KB)")
 
-    # ---------------- UDP Mouse Receiver ----------------
+    # ---------------- UDP Mouse & Audio Receiver ----------------
 
     def _udp_mouse_loop(self) -> None:
         while self._running and self._udp_sock:
             try:
-                data, _addr = self._udp_sock.recvfrom(512)
+                data, _addr = self._udp_sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except OSError:
                 break
             try:
-                seq, x, y, _flags = self._cipher.decrypt_udp_mouse(data)
-                # Drop stale out-of-order Wi-Fi packets (handles uint32 wraparound cleanly)
-                diff = (seq - self._last_udp_seq) & 0xFFFFFFFF
-                if seq != 0 and (self._last_udp_seq == 0 or (0 < diff < 0x80000000)):
-                    self._last_udp_seq = seq
-                    self._injector.move_mouse_absolute(x, y)
+                if data.startswith(UDP_MAGIC):
+                    seq, x, y, _flags = self._cipher.decrypt_udp_mouse(data)
+                    # Drop stale out-of-order Wi-Fi packets (handles uint32 wraparound cleanly)
+                    diff = (seq - self._last_udp_seq) & 0xFFFFFFFF
+                    if seq != 0 and (self._last_udp_seq == 0 or (0 < diff < 0x80000000)):
+                        self._last_udp_seq = seq
+                        self._injector.move_mouse_absolute(x, y)
+                elif data.startswith(UDP_AUDIO_MAGIC):
+                    seq, _sr, _ch, pcm = self._cipher.decrypt_udp_audio(data)
+                    diff = (seq - self._last_audio_seq) & 0xFFFFFFFF
+                    if seq != 0 and (self._last_audio_seq == 0 or (0 < diff < 0x80000000)):
+                        self._last_audio_seq = seq
+                        if self._on_audio_packet:
+                            self._on_audio_packet(pcm)
+                        self._audio_player.enqueue_pcm(pcm)
             except Exception:
                 continue
 

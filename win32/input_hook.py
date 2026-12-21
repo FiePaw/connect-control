@@ -12,7 +12,11 @@ Design goals:
      Master cursor and saves Master's previous foreground window. This prevents Master's active apps
      (including foreground Raw Input / DirectManipulation apps) from executing multi-key shortcuts or
      touchpad scrolls, and restores focus to Master's previous window cleanly on return.
-- Built-in failsafe hotkey: Ctrl + Alt + Esc immediately releases remote capture back to Master.
+- Tracks physical Left Mouse Button state for seamless Drag-Window-to-Client transitions.
+- Built-in hotkeys:
+  - Ctrl + Alt + Esc: Emergency failsafe (returns mouse & keyboard control to Master immediately).
+  - Ctrl + Alt + W: Send active Master window to Client (View-Only Extend).
+  - Ctrl + Alt + Shift + W: Recall all extended windows back to Master.
 """
 
 from __future__ import annotations
@@ -77,8 +81,12 @@ SWP_SHOWWINDOW = 0x0040
 SW_HIDE = 0
 BLACK_BRUSH = 4
 
-# Virtual keys for failsafe check
+# Virtual keys for failsafe & window-cast hotkeys
 VK_ESCAPE = 0x1B
+VK_W = 0x57
+VK_SHIFT = 0x10
+VK_LSHIFT = 0xA0
+VK_RSHIFT = 0xA1
 VK_CONTROL = 0x11
 VK_LCONTROL = 0xA2
 VK_RCONTROL = 0xA3
@@ -269,22 +277,32 @@ class MasterInputHook:
         on_remote_mouse_event: Callable[[dict], None],
         on_remote_key_event: Callable[[dict], None],
         on_failsafe: Callable[[], None],
+        on_local_lbutton_down: Optional[Callable[[int, int], None]] = None,
+        on_local_lbutton_up: Optional[Callable[[int, int], None]] = None,
+        on_hotkey_cast_window: Optional[Callable[[], None]] = None,
+        on_hotkey_recall_windows: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_local_move = on_local_move
         self._on_remote_move = on_remote_move
         self._on_remote_mouse_event = on_remote_mouse_event
         self._on_remote_key_event = on_remote_key_event
         self._on_failsafe = on_failsafe
+        self._on_local_lbutton_down = on_local_lbutton_down
+        self._on_local_lbutton_up = on_local_lbutton_up
+        self._on_hotkey_cast_window = on_hotkey_cast_window
+        self._on_hotkey_recall_windows = on_hotkey_recall_windows
 
         self._remote_active = False
         self._park_x = 960
         self._park_y = 540
         self._last_local_x: Optional[int] = None
         self._last_local_y: Optional[int] = None
+        self._physical_lmb_down = False
 
         # Track held modifier VKs explicitly so multi-key state never desyncs
         self._held_ctrl_vks: Set[int] = set()
         self._held_alt_vks: Set[int] = set()
+        self._held_shift_vks: Set[int] = set()
 
         self._hook_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
@@ -307,6 +325,10 @@ class MasterInputHook:
         return self._remote_active
 
     @property
+    def is_lmb_down(self) -> bool:
+        return self._physical_lmb_down
+
+    @property
     def shield_hwnd(self) -> Optional[int]:
         return self._shield_hwnd
 
@@ -320,6 +342,7 @@ class MasterInputHook:
         self._park_y = int(park_y)
         self._held_ctrl_vks.clear()
         self._held_alt_vks.clear()
+        self._held_shift_vks.clear()
         self._remote_active = True
         set_cursor_pos(self._park_x, self._park_y)
         if self._shield_hwnd:
@@ -330,6 +353,7 @@ class MasterInputHook:
         self._remote_active = False
         self._held_ctrl_vks.clear()
         self._held_alt_vks.clear()
+        self._held_shift_vks.clear()
         self._last_local_x = int(restore_x)
         self._last_local_y = int(restore_y)
         if self._shield_hwnd:
@@ -340,6 +364,7 @@ class MasterInputHook:
         if self._running:
             return
         self._running = True
+        self._physical_lmb_down = False
         self._ready_event.clear()
         self._last_local_x, self._last_local_y = get_cursor_pos()
 
@@ -355,8 +380,10 @@ class MasterInputHook:
             return
         self._running = False
         self._remote_active = False
+        self._physical_lmb_down = False
         self._held_ctrl_vks.clear()
         self._held_alt_vks.clear()
+        self._held_shift_vks.clear()
         if self._shield_hwnd:
             try:
                 user32.PostMessageW(wintypes.HWND(self._shield_hwnd), WM_CLOSE, 0, 0)
@@ -445,6 +472,18 @@ class MasterInputHook:
             self._on_remote_key_event(data)
         elif kind == "failsafe":
             self._on_failsafe()
+        elif kind == "local_lbtn":
+            is_down, x, y = data
+            if is_down and self._on_local_lbutton_down:
+                self._on_local_lbutton_down(x, y)
+            elif not is_down and self._on_local_lbutton_up:
+                self._on_local_lbutton_up(x, y)
+        elif kind == "hotkey_cast":
+            if self._on_hotkey_cast_window:
+                self._on_hotkey_cast_window()
+        elif kind == "hotkey_recall":
+            if self._on_hotkey_recall_windows:
+                self._on_hotkey_recall_windows()
 
     def _reinstall_hooks_top(self) -> None:
         """Re-install low-level hooks at the head of Windows' LIFO hook chain (zero-gap swap)."""
@@ -607,8 +646,18 @@ class MasterInputHook:
 
                 x, y = int(info.pt.x), int(info.pt.y)
 
+                # Track physical LMB state across both Local & Remote modes
+                if wParam == WM_LBUTTONDOWN:
+                    self._physical_lmb_down = True
+                elif wParam == WM_LBUTTONUP:
+                    self._physical_lmb_down = False
+
                 if not self._remote_active:
-                    if wParam == WM_MOUSEMOVE:
+                    if wParam == WM_LBUTTONDOWN:
+                        self._event_queue.put(("local_lbtn", (True, x, y)))
+                    elif wParam == WM_LBUTTONUP:
+                        self._event_queue.put(("local_lbtn", (False, x, y)))
+                    elif wParam == WM_MOUSEMOVE:
                         lx = self._last_local_x if self._last_local_x is not None else x
                         ly = self._last_local_y if self._last_local_y is not None else y
                         dx = x - lx
@@ -690,6 +739,11 @@ class MasterInputHook:
                         self._held_alt_vks.discard(vk)
                     else:
                         self._held_alt_vks.add(vk)
+                elif vk in (VK_SHIFT, VK_LSHIFT, VK_RSHIFT):
+                    if is_up:
+                        self._held_shift_vks.discard(vk)
+                    else:
+                        self._held_shift_vks.add(vk)
 
                 # Emergency Failsafe: Ctrl + Alt + Esc -> immediately force back to Master
                 if not is_up and vk == VK_ESCAPE and self._held_ctrl_vks and self._held_alt_vks:
@@ -697,9 +751,21 @@ class MasterInputHook:
                         self._remote_active = False
                         self._held_ctrl_vks.clear()
                         self._held_alt_vks.clear()
+                        self._held_shift_vks.clear()
                         if self._shield_hwnd:
                             user32.PostMessageW(wintypes.HWND(self._shield_hwnd), WM_APP_EXIT_REMOTE, 0, 0)
                         self._event_queue.put(("failsafe", None))
+                        return 1
+
+                # Window Cast Hotkeys:
+                # - Ctrl + Alt + Shift + W -> Recall all extended windows back to Master
+                # - Ctrl + Alt + W (when in local Master mode) -> Send active Master window to Client
+                if not is_up and vk == VK_W and self._held_ctrl_vks and self._held_alt_vks:
+                    if self._held_shift_vks and self._on_hotkey_recall_windows:
+                        self._event_queue.put(("hotkey_recall", None))
+                        return 1
+                    if not self._held_shift_vks and not self._remote_active and self._on_hotkey_cast_window:
+                        self._event_queue.put(("hotkey_cast", None))
                         return 1
 
                 if self._remote_active:

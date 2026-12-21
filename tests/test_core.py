@@ -606,3 +606,218 @@ def test_live_pin_update_reconnects_without_restart_and_clear_mismatch_log():
     finally:
         client.stop()
         master.stop()
+
+
+def test_window_frame_pack_unpack_and_config(tmp_path):
+    from core.protocol import FRAME_FMT_JPEG, pack_window_frame, unpack_window_frame
+
+    raw_jpg = b"\xff\xd8\xff\xe0TESTJPEGDATA\xff\xd9"
+    packed = pack_window_frame(wid=7, width=1280, height=720, fmt=FRAME_FMT_JPEG, image_bytes=raw_jpg)
+    wid, w, h, fmt, data = unpack_window_frame(packed)
+    assert (wid, w, h, fmt, data) == (7, 1280, 720, FRAME_FMT_JPEG, raw_jpg)
+
+    cfg_path = tmp_path / "cast_config.json"
+    cfg = AppConfig(window_cast_enabled=True, window_cast_fps=120, window_cast_quality=10)
+    cfg.save(cfg_path)
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.window_cast_enabled is True
+    assert loaded.window_cast_fps == 30
+    assert loaded.window_cast_quality == 40
+
+
+def test_window_cast_hotkeys_in_input_hook():
+    from win32.input_hook import (
+        KBDLLHOOKSTRUCT,
+        MasterInputHook,
+        WM_KEYDOWN,
+        WM_KEYUP,
+        WM_SYSKEYDOWN,
+    )
+
+    cast_hits = []
+    recall_hits = []
+    hook = MasterInputHook(
+        on_local_move=lambda *a: False,
+        on_remote_move=lambda *a: None,
+        on_remote_mouse_event=lambda *a: None,
+        on_remote_key_event=lambda *a: None,
+        on_failsafe=lambda: None,
+        on_hotkey_cast_window=lambda: cast_hits.append(True),
+        on_hotkey_recall_windows=lambda: recall_hits.append(True),
+    )
+    hook._running = True
+
+    # Local mode: Ctrl + Alt + W triggers hotkey_cast and suppresses W
+    for wparam, vk in ((WM_KEYDOWN, 0xA2), (WM_SYSKEYDOWN, 0xA4)):
+        st = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=0, flags=0, time=0, dwExtraInfo=0)
+        hook._kbd_proc(0, wparam, ctypes.addressof(st))
+    st_w = KBDLLHOOKSTRUCT(vkCode=0x57, scanCode=0x11, flags=0, time=0, dwExtraInfo=0)
+    assert hook._kbd_proc(0, WM_KEYDOWN, ctypes.addressof(st_w)) == 1
+    assert hook._event_queue.get_nowait()[0] == "hotkey_cast"
+
+    # Ctrl + Alt + Shift + W triggers hotkey_recall
+    st_shift = KBDLLHOOKSTRUCT(vkCode=0xA0, scanCode=0x2A, flags=0, time=0, dwExtraInfo=0)
+    hook._kbd_proc(0, WM_KEYDOWN, ctypes.addressof(st_shift))
+    assert hook._kbd_proc(0, WM_KEYDOWN, ctypes.addressof(st_w)) == 1
+    assert hook._event_queue.get_nowait()[0] == "hotkey_recall"
+
+    # Release modifiers
+    for vk in (0xA0, 0xA4, 0xA2):
+        st = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=0, flags=0x80, time=0, dwExtraInfo=0)
+        hook._kbd_proc(0, WM_KEYUP, ctypes.addressof(st))
+
+
+def test_window_cast_park_capture_and_restore():
+    if not HAS_PIL:
+        pytest.skip("Pillow not installed")
+    import tkinter as tk
+    from PIL import Image
+    from win32.window_cast import (
+        capture_window_jpeg,
+        get_window_rect,
+        park_window_offscreen,
+        restore_parked_window,
+    )
+
+    root = tk.Tk()
+    try:
+        root.title("CastUnitTestWindow")
+        root.geometry("320x200+120+120")
+        lbl = tk.Label(root, text="LIVE", bg="#10b981", fg="white", font=("Segoe UI", 20, "bold"))
+        lbl.pack(fill="both", expand=True)
+        root.update()
+        hwnd = int(root.wm_frame(), 16)
+
+        parked = park_window_offscreen(hwnd, slot_index=0)
+        assert parked is not None
+        assert parked.parked_offscreen is True
+        assert parked.orig_left <= 130 and parked.orig_top <= 130
+
+        # Capture off-screen frame
+        res1, cs1 = capture_window_jpeg(hwnd, last_checksum=0, quality=80)
+        assert res1 is not None and cs1 != 0
+        w1, h1, jpg1 = res1
+        img1 = Image.open(io.BytesIO(jpg1))
+        assert img1.size == (w1, h1)
+
+        # Identical idle frame must be skipped (returns None with same checksum)
+        res_idle, cs_idle = capture_window_jpeg(hwnd, last_checksum=cs1, quality=80)
+        assert res_idle is None and cs_idle == cs1
+
+        # Update window content while parked off-screen -> must capture new frame
+        lbl.configure(text="UPDATED", bg="#2563eb")
+        root.update()
+        res2, cs2 = capture_window_jpeg(hwnd, last_checksum=cs1, quality=80)
+        assert res2 is not None and cs2 != cs1
+
+        # Restore back to Master's original coordinates
+        assert restore_parked_window(parked, bring_to_front=False) is True
+        root.update()
+        rect_back = get_window_rect(hwnd)
+        assert rect_back is not None
+        assert rect_back[0] < 1000
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_loopback_window_cast_stream_and_client_recall():
+    if not HAS_PIL:
+        pytest.skip("Pillow not installed")
+    import tkinter as tk
+    from core.network_client import ClientController
+    from core.network_master import MasterController
+
+    tcp_port = _free_port()
+    udp_port = _free_port()
+    disc_port = _free_port()
+
+    m_cfg = AppConfig(
+        device_id="cast-master",
+        device_name="CAST-MASTER",
+        mode="master",
+        pin="445566",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        window_cast_enabled=True,
+        window_cast_fps=15,
+    )
+    c_cfg = AppConfig(
+        device_id="cast-client",
+        device_name="CAST-CLIENT",
+        mode="client",
+        pin="445566",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        manual_host="127.0.0.1",
+    )
+
+    started_events: list[dict] = []
+    frames_received: list[tuple[int, int, int, int, bytes]] = []
+    stopped_events: list[tuple[int, str]] = []
+
+    master = MasterController(m_cfg, on_log=lambda _m: None, on_state_changed=lambda: None)
+    client = ClientController(
+        c_cfg,
+        on_log=lambda _m: None,
+        on_state_changed=lambda: None,
+        on_masters_updated=lambda _m: None,
+        on_window_start=started_events.append,
+        on_window_frame=lambda wid, w, h, fmt, b: frames_received.append((wid, w, h, fmt, b)),
+        on_window_stop=lambda wid, reason: stopped_events.append((wid, reason)),
+    )
+
+    root = tk.Tk()
+    try:
+        root.title("LoopbackCastApp")
+        root.geometry("300x180+150+150")
+        tk.Label(root, text="EXTEND TEST", bg="#22262e", fg="#10b981").pack(fill="both", expand=True)
+        root.update()
+        hwnd = int(root.wm_frame(), 16)
+
+        master.start()
+        client.start(manual_host="127.0.0.1")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if client.is_connected and master.topology.get_device("cast-client") is not None:
+                break
+            time.sleep(0.05)
+        assert client.is_connected
+
+        cast = master.cast_window_to_client(hwnd, "cast-client")
+        assert cast is not None
+        assert len(master.get_cast_windows_snapshot()) == 1
+
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if started_events and frames_received:
+                break
+            time.sleep(0.05)
+
+        assert len(started_events) == 1
+        assert started_events[0]["wid"] == cast.wid
+        assert started_events[0]["title"] == "LoopbackCastApp"
+        assert len(frames_received) >= 1
+        assert frames_received[0][0] == cast.wid
+        assert frames_received[0][4].startswith(b"\xff\xd8")  # Valid JPEG header
+
+        # Client closes viewer -> Master recalls & restores window automatically
+        client.notify_window_closed(cast.wid, reason="Viewer closed on Client")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if len(master.get_cast_windows_snapshot()) == 0:
+                break
+            time.sleep(0.05)
+        assert len(master.get_cast_windows_snapshot()) == 0
+    finally:
+        client.stop()
+        master.stop()
+        try:
+            root.destroy()
+        except Exception:
+            pass

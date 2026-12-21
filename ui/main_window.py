@@ -21,6 +21,7 @@ from core.network_master import MasterController
 from core.protocol import get_local_ip
 from core.topology import DeviceNode
 from ui.layout_canvas import LayoutCanvas
+from ui.window_viewer import WindowViewerManager
 from win32.clipboard import HAS_PIL
 from win32.display import apply_dark_titlebar, get_monitors
 
@@ -67,13 +68,21 @@ class ConnectControlApp:
         except Exception:
             pass
 
-        # Apply Windows 10/11 dark titlebar
+        # Apply Windows 10/11 dark titlebar & record own HWND so Master never parks itself
+        self._own_hwnd: Optional[int] = None
         self.root.update_idletasks()
         try:
             hwnd = int(self.root.wm_frame(), 16)
+            self._own_hwnd = hwnd
             apply_dark_titlebar(hwnd)
         except Exception:
             pass
+
+        self._viewer_mgr = WindowViewerManager(
+            self.root,
+            on_user_close=self._on_viewer_closed_by_user,
+            on_drag_state=self._on_viewer_drag_state,
+        )
 
         self._setup_styles()
         self._build_ui()
@@ -260,6 +269,7 @@ class ConnectControlApp:
             (getattr(self, "_failsafe_label", None), wrap_box),
             (getattr(self, "_empty_clients_label", None), wrap_card),
             (getattr(self, "_empty_discovered_label", None), wrap_card),
+            (getattr(self, "_cast_hint_label", None), wrap_card),
         ):
             if lbl is not None and lbl.winfo_exists():
                 lbl.configure(wraplength=wl)
@@ -430,6 +440,40 @@ class ConnectControlApp:
 
         self._discovered_frame = tk.Frame(self._card_connect, bg=BG_CARD)
         self._discovered_frame.pack(fill="x")
+
+        # --- Card 2b: Extended Windows (Option A View-Only on Client, Master mode) ---
+        self._card_cast = self._make_card(parent, "EXTENDED WINDOWS (VIEW-ONLY)", **pad)
+
+        self._win_cast_var = tk.BooleanVar(value=bool(self.config.window_cast_enabled and HAS_PIL))
+        cast_lbl = "Drag Windows to Client (View-Only)" if HAS_PIL else "Extend Windows (install Pillow)"
+        tk.Checkbutton(
+            self._card_cast,
+            text=cast_lbl,
+            variable=self._win_cast_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY if HAS_PIL else TEXT_MUTED,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9),
+            state="normal" if HAS_PIL else "disabled",
+            command=self._on_window_cast_toggle,
+        ).pack(anchor="w")
+
+        self._cast_hint_label = tk.Label(
+            self._card_cast,
+            text="Drag a window titlebar past the Client edge, or press Ctrl+Alt+W (Send) / Ctrl+Alt+Shift+W (Recall All).",
+            bg=BG_CARD,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=256,
+        )
+        self._cast_hint_label.pack(fill="x", anchor="w", pady=(3, 6))
+
+        self._cast_list_frame = tk.Frame(self._card_cast, bg=BG_CARD)
+        self._cast_list_frame.pack(fill="x")
 
         # --- Card 3: Touchpad & Scroll Settings (Master mode) ---
         self._card_scroll = self._make_card(parent, "TOUCHPAD & SCROLL", **pad)
@@ -689,6 +733,7 @@ class ConnectControlApp:
             self._btn_mode_client.configure(bg=BG_INPUT, fg=TEXT_SECONDARY)
             self._card_connect.pack_forget()
             self._card_clients.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
+            self._card_cast.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._card_scroll.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._btn_arrange.pack(side="right", padx=4)
             self.canvas.set_interactive(True)
@@ -701,6 +746,7 @@ class ConnectControlApp:
             self._btn_mode_client.configure(bg=ACCENT_BLUE, fg="#FFFFFF")
             self._btn_mode_master.configure(bg=BG_INPUT, fg=TEXT_SECONDARY)
             self._card_clients.pack_forget()
+            self._card_cast.pack_forget()
             self._card_scroll.pack_forget()
             self._card_connect.pack(fill="x", padx=14, pady=(12, 0), before=self._card_feat)
             self._btn_arrange.pack_forget()
@@ -728,6 +774,7 @@ class ConnectControlApp:
                     on_log=self._enqueue_log,
                     on_state_changed=self._enqueue_state_refresh,
                     on_cursor_update=self._enqueue_cursor_update,
+                    own_hwnd=self._own_hwnd,
                 )
                 self._master.start()
             else:
@@ -736,6 +783,10 @@ class ConnectControlApp:
                     on_log=self._enqueue_log,
                     on_state_changed=self._enqueue_state_refresh,
                     on_masters_updated=self._enqueue_masters_update,
+                    on_window_start=self._enqueue_window_start,
+                    on_window_frame=self._enqueue_window_frame,
+                    on_window_move=self._enqueue_window_move,
+                    on_window_stop=self._enqueue_window_stop,
                 )
                 self._client.start(manual_host=self._manual_ip_var.get())
         except Exception as exc:
@@ -751,6 +802,7 @@ class ConnectControlApp:
         if self._client:
             self._client.stop()
             self._client = None
+        self._viewer_mgr.close_all()
         self._discovered_masters.clear()
         self._sync_mode_ui()
         self._refresh_ui_state()
@@ -842,6 +894,31 @@ class ConnectControlApp:
         mode_lbl = "Reverse / Natural" if rev else "Standard"
         self._append_log(f"Scroll direction set to {mode_lbl}")
 
+    def _on_window_cast_toggle(self) -> None:
+        enabled = bool(self._win_cast_var.get())
+        if self._master:
+            self._master.update_window_cast_settings(enabled)
+        else:
+            self.config.window_cast_enabled = enabled
+            self.config.save()
+        self._append_log(f"Extended Windows (View-Only) {'enabled' if enabled else 'disabled'}")
+
+    def _recall_single_window(self, wid: int) -> None:
+        if self._master and self._master.is_running:
+            self._master.recall_window(wid, reason="Recalled from Master UI")
+
+    def _recall_all_windows(self) -> None:
+        if self._master and self._master.is_running:
+            self._master.recall_all_windows(reason="Recalled All from Master UI")
+
+    def _on_viewer_closed_by_user(self, wid: int, reason: str) -> None:
+        if self._client and self._client.is_running:
+            self._client.notify_window_closed(wid, reason=reason)
+
+    def _on_viewer_drag_state(self, wid: int, dragging: bool) -> None:
+        if self._client and self._client.is_running:
+            self._client.notify_window_drag(wid, dragging)
+
     def _on_clipboard_toggle(self) -> None:
         t = bool(self._clip_text_var.get())
         img = bool(self._clip_img_var.get())
@@ -907,9 +984,23 @@ class ConnectControlApp:
     def _enqueue_masters_update(self, masters: List[DiscoveredMaster]) -> None:
         self._ui_queue.put(("masters", masters))
 
+    def _enqueue_window_start(self, info: dict) -> None:
+        self._ui_queue.put(("win_start", info))
+
+    def _enqueue_window_frame(self, wid: int, _w: int, _h: int, _fmt: int, img_bytes: bytes) -> None:
+        self._ui_queue.put(("win_frame", (wid, img_bytes)))
+
+    def _enqueue_window_move(self, wid: int, x: int, y: int) -> None:
+        self._ui_queue.put(("win_move", (wid, x, y)))
+
+    def _enqueue_window_stop(self, wid: int, _reason: str) -> None:
+        self._ui_queue.put(("win_stop", wid))
+
     def _poll_ui_queue(self) -> None:
         need_state = False
         latest_cursor = None
+        latest_frames: dict[int, bytes] = {}
+        latest_moves: dict[int, tuple[int, int]] = {}
         while True:
             try:
                 kind, data = self._ui_queue.get_nowait()
@@ -924,13 +1015,31 @@ class ConnectControlApp:
             elif kind == "masters":
                 self._discovered_masters = data
                 self._render_discovered_masters()
+            elif kind == "win_start":
+                self._viewer_mgr.open_or_update(data)
+            elif kind == "win_frame":
+                wid, img_bytes = data
+                latest_frames[int(wid)] = img_bytes
+            elif kind == "win_move":
+                wid, x, y = data
+                latest_moves[int(wid)] = (x, y)
+            elif kind == "win_stop":
+                wid = int(data)
+                latest_frames.pop(wid, None)
+                latest_moves.pop(wid, None)
+                self._viewer_mgr.close_window(wid)
+
+        for wid, (x, y) in latest_moves.items():
+            self._viewer_mgr.move_window(wid, x, y)
+        for wid, img_bytes in latest_frames.items():
+            self._viewer_mgr.push_frame(wid, img_bytes)
 
         if need_state:
             self._refresh_ui_state()
         if latest_cursor:
             self.canvas.update_cursor(*latest_cursor)
 
-        self.root.after(33, self._poll_ui_queue)
+        self.root.after(20, self._poll_ui_queue)
 
     def _refresh_canvas_preview(self) -> None:
         """Render local monitors even before the Master/Client service starts."""
@@ -1046,9 +1155,79 @@ class ConnectControlApp:
                     wraplength=self._sidebar_wrap_px(64),
                 )
                 self._empty_clients_label.pack(fill="x", anchor="w")
+            self._render_cast_windows_list()
         else:
             self._render_discovered_masters()
         self.root.after_idle(self._on_sidebar_configure)
+
+    def _render_cast_windows_list(self) -> None:
+        for child in self._cast_list_frame.winfo_children():
+            child.destroy()
+
+        casts = self._master.get_cast_windows_snapshot() if (self._master and self._master.is_running) else []
+        if not casts:
+            return
+
+        for item in casts:
+            row = tk.Frame(
+                self._cast_list_frame,
+                bg=BG_INPUT,
+                highlightthickness=1,
+                highlightbackground=BORDER_SUBTLE,
+                padx=8,
+                pady=5,
+            )
+            row.pack(fill="x", pady=(0, 5))
+
+            left = tk.Frame(row, bg=BG_INPUT)
+            left.pack(side="left", fill="x", expand=True)
+
+            short_title = item["title"]
+            if len(short_title) > 22:
+                short_title = short_title[:21] + "…"
+            tk.Label(
+                left,
+                text=short_title,
+                bg=BG_INPUT,
+                fg=TEXT_PRIMARY,
+                font=("Segoe UI Semibold", 8),
+                anchor="w",
+            ).pack(anchor="w")
+            tk.Label(
+                left,
+                text=f"→ {item['target_name']}",
+                bg=BG_INPUT,
+                fg=ACCENT_GREEN,
+                font=("Segoe UI", 7),
+                anchor="w",
+            ).pack(anchor="w")
+
+            tk.Button(
+                row,
+                text="Recall",
+                bg=BTN_SECONDARY,
+                fg=TEXT_PRIMARY,
+                bd=0,
+                padx=8,
+                pady=3,
+                font=("Segoe UI", 7),
+                cursor="hand2",
+                command=lambda wid=item["wid"]: self._recall_single_window(wid),
+            ).pack(side="right", padx=(6, 0))
+
+        if len(casts) > 1:
+            tk.Button(
+                self._cast_list_frame,
+                text=f"Recall All ({len(casts)})",
+                bg=BTN_SECONDARY,
+                fg=TEXT_PRIMARY,
+                bd=0,
+                padx=8,
+                pady=4,
+                font=("Segoe UI Semibold", 8),
+                cursor="hand2",
+                command=self._recall_all_windows,
+            ).pack(fill="x", pady=(2, 0))
 
     def _render_discovered_masters(self) -> None:
         for child in self._discovered_frame.winfo_children():

@@ -7,6 +7,9 @@ TCP framing:
 UDP mouse framing:
     [4B magic b"CCv1"][12B AES-GCM nonce][ciphertext + 16B tag]
     Plaintext: [4B uint32 seq][4B int32 x][4B int32 y][1B uint8 flags]
+
+Window frame payload (MSG_WINDOW_FRAME):
+    [4B uint32 wid][2B uint16 width][2B uint16 height][1B uint8 fmt][image bytes]
 """
 
 from __future__ import annotations
@@ -39,8 +42,35 @@ MSG_CLIPBOARD_TEXT = 7
 MSG_CLIPBOARD_IMAGE = 8
 MSG_PING = 9
 MSG_PONG = 10
+MSG_WINDOW_START = 11
+MSG_WINDOW_FRAME = 12
+MSG_WINDOW_STOP = 13
+MSG_WINDOW_MOVE = 14
+MSG_WINDOW_DRAG = 15
+
+# Image format tags inside MSG_WINDOW_FRAME
+FRAME_FMT_JPEG = 1
+FRAME_FMT_PNG = 2
 
 _UDP_MOUSE_STRUCT = struct.Struct("!IiiB")
+_WINDOW_FRAME_HEADER = struct.Struct("!IHHB")
+
+
+def pack_window_frame(wid: int, width: int, height: int, fmt: int, image_bytes: bytes) -> bytes:
+    header = _WINDOW_FRAME_HEADER.pack(
+        int(wid) & 0xFFFFFFFF,
+        max(1, min(65535, int(width))),
+        max(1, min(65535, int(height))),
+        int(fmt) & 0xFF,
+    )
+    return header + image_bytes
+
+
+def unpack_window_frame(body: bytes) -> Tuple[int, int, int, int, bytes]:
+    if len(body) <= _WINDOW_FRAME_HEADER.size:
+        raise ValueError("Window frame payload too short")
+    wid, width, height, fmt = _WINDOW_FRAME_HEADER.unpack_from(body, 0)
+    return wid, width, height, fmt, body[_WINDOW_FRAME_HEADER.size :]
 
 
 @lru_cache(maxsize=16)

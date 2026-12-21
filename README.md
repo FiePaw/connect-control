@@ -14,6 +14,7 @@ Unduh file **`ConnectControl.exe`** siap pakai dari halaman [GitHub Releases](ht
 - **Low-Latency Encrypted Protocol:** Pergerakan mouse via UDP (`54547`) dengan drop paket telat, klik/keyboard/clipboard via TCP (`54546`, `TCP_NODELAY`), seluruhnya terenkripsi **AES-256-GCM** berbasis Pairing PIN 6-digit.
 - **Precision Touchpad & Scroll Controls:** Dukungan penuh scroll dua jari Windows Precision Touchpad, slider sensitivitas scroll (`0.2x` – `4.0x`) dengan akumulasi pecahan, serta toggle **Reverse / Natural Scroll** real-time.
 - **Multi-Key Shortcut Isolation:** Capture Shield mengisolasi fokus Master dan menaikkan prioritas hook saat mode Remote aktif agar kombinasi 3+ tombol (seperti `Ctrl+Shift+Esc`, `Win+Shift+S`, dll.) dieksekusi di Client, bukan Master.
+- **Extended Windows (View-Only di Client):** Seret *titlebar* jendela aplikasi di Master melewati tepi layar ke arah Client (atau tekan **`Ctrl + Alt + W`**) untuk memindahkannya sementara ke jendela *view-only* live di layar Client (~20 FPS, terenkripsi AES-256-GCM, 0 bandwidth saat layar diam). Tarik balik melewati tepi, klik **`↩ Return to Master`** / tombol **Recall**, atau tekan **`Ctrl + Alt + Shift + W`** untuk mengembalikan jendela ke Master.
 - **Shared Clipboard (Teks & Gambar):** Event-driven (`WM_CLIPBOARDUPDATE`) dengan anti-loop hash SHA-256.
 - **Safety First:** Stuck-Key Guard (melepas semua tombol saat fokus berpindah/putus) + Emergency Failsafe Hotkey **`Ctrl + Alt + Esc`** untuk mengembalikan kendali ke Master kapan saja.
 

@@ -1,4 +1,4 @@
-"""Client Engine: LAN Master discovery, encrypted TCP/UDP receiver, input injection, and clipboard sync."""
+"""Client Engine: LAN Master discovery, encrypted TCP/UDP receiver, input injection, clipboard sync, and view-only window viewer relay."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 from cryptography.exceptions import InvalidTag
 
@@ -25,10 +25,16 @@ from core.protocol import (
     MSG_PING,
     MSG_PONG,
     MSG_TOPOLOGY_UPDATE,
+    MSG_WINDOW_DRAG,
+    MSG_WINDOW_FRAME,
+    MSG_WINDOW_MOVE,
+    MSG_WINDOW_START,
+    MSG_WINDOW_STOP,
     PacketCipher,
     get_local_ip,
     pin_fingerprint,
     recv_tcp_packet,
+    unpack_window_frame,
 )
 from win32.clipboard import ClipboardSync, sha256_hex
 from win32.display import DisplayWatcher, MonitorInfo, get_monitors
@@ -48,7 +54,7 @@ class DiscoveredMaster:
 
 
 class ClientController:
-    """Connects to a Master on LAN, reports all local displays, and injects mouse/keyboard/clipboard."""
+    """Connects to a Master on LAN, reports all local displays, injects input, and relays view-only Master window streams."""
 
     def __init__(
         self,
@@ -56,11 +62,19 @@ class ClientController:
         on_log: Callable[[str], None],
         on_state_changed: Callable[[], None],
         on_masters_updated: Callable[[List[DiscoveredMaster]], None],
+        on_window_start: Optional[Callable[[dict], None]] = None,
+        on_window_frame: Optional[Callable[[int, int, int, int, bytes], None]] = None,
+        on_window_move: Optional[Callable[[int, int, int], None]] = None,
+        on_window_stop: Optional[Callable[[int, str], None]] = None,
     ) -> None:
         self.config = config
         self._on_log = on_log
         self._on_state_changed = on_state_changed
         self._on_masters_updated = on_masters_updated
+        self._on_window_start = on_window_start
+        self._on_window_frame = on_window_frame
+        self._on_window_move = on_window_move
+        self._on_window_stop = on_window_stop
 
         self._cipher = PacketCipher(config.pin)
         self.local_ip = get_local_ip()
@@ -90,6 +104,9 @@ class ClientController:
         self._last_udp_seq: int = 0
         self._send_queue: queue.Queue = queue.Queue(maxsize=256)
         self._reconnect_event = threading.Event()
+
+        self._active_wids_lock = threading.Lock()
+        self._active_wids: Set[int] = set()
 
         self._discovered_lock = threading.Lock()
         self._discovered: Dict[str, DiscoveredMaster] = {}
@@ -161,6 +178,34 @@ class ClientController:
             except Exception:
                 pass
 
+    def notify_window_closed(self, wid: int, reason: str = "Closed on Client") -> None:
+        """Tell Master that the Client viewer for wid was closed/returned so Master restores its real window."""
+        with self._active_wids_lock:
+            self._active_wids.discard(int(wid))
+        if self._connected:
+            frame = self._cipher.encrypt_tcp_json(
+                MSG_WINDOW_STOP,
+                {"wid": int(wid), "reason": reason},
+            )
+            self._enqueue_send(frame)
+
+    def notify_window_drag(self, wid: int, dragging: bool) -> None:
+        """Tell Master when the user starts/stops dragging a Client viewer header bar (enables drag-back recall)."""
+        if self._connected:
+            frame = self._cipher.encrypt_tcp_json(
+                MSG_WINDOW_DRAG,
+                {"wid": int(wid), "dragging": bool(dragging)},
+            )
+            self._enqueue_send(frame)
+
+    def _close_all_remote_viewers(self, reason: str) -> None:
+        with self._active_wids_lock:
+            wids = list(self._active_wids)
+            self._active_wids.clear()
+        if self._on_window_stop:
+            for wid in wids:
+                self._on_window_stop(wid, reason)
+
     def start(self, manual_host: str = "") -> None:
         if self._running:
             return
@@ -202,6 +247,7 @@ class ClientController:
         self._connected = False
         self._focused = False
         self._reconnect_event.set()
+        self._close_all_remote_viewers("Client stopped")
         self._injector.release_all_keys()
         self._display_watcher.stop()
         self._clipboard.stop()
@@ -363,6 +409,7 @@ class ClientController:
                 was_connected = self._connected
                 self._connected = False
                 self._focused = False
+                self._close_all_remote_viewers("Disconnected from Master")
                 self._injector.release_all_keys()
                 self._enqueue_send(None)
                 try:
@@ -430,6 +477,30 @@ class ClientController:
             self._on_state_changed()
         elif mtype == MSG_PING:
             self._enqueue_send(self._cipher.encrypt_tcp_frame(MSG_PONG, body))
+        elif mtype == MSG_WINDOW_START:
+            info = json.loads(body.decode("utf-8"))
+            wid = int(info["wid"])
+            with self._active_wids_lock:
+                self._active_wids.add(wid)
+            self._log(f"Viewing Master window: '{info.get('title', 'Window')}' (View-Only)")
+            if self._on_window_start:
+                self._on_window_start(info)
+        elif mtype == MSG_WINDOW_FRAME:
+            wid, w, h, fmt, img_bytes = unpack_window_frame(body)
+            if self._on_window_frame:
+                self._on_window_frame(wid, w, h, fmt, img_bytes)
+        elif mtype == MSG_WINDOW_MOVE:
+            ev = json.loads(body.decode("utf-8"))
+            if self._on_window_move:
+                self._on_window_move(int(ev["wid"]), int(ev["x"]), int(ev["y"]))
+        elif mtype == MSG_WINDOW_STOP:
+            ev = json.loads(body.decode("utf-8"))
+            wid = int(ev.get("wid", 0))
+            reason = str(ev.get("reason", "Stopped by Master"))
+            with self._active_wids_lock:
+                self._active_wids.discard(wid)
+            if self._on_window_stop:
+                self._on_window_stop(wid, reason)
         elif mtype == MSG_CLIPBOARD_TEXT:
             if self.config.clipboard_text:
                 text = body.decode("utf-8", errors="replace")

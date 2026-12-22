@@ -84,6 +84,7 @@ WM_MOUSEHWHEEL = 0x020E
 # Cursor lock & fullscreen constants
 CURSOR_SHOWING = 0x00000001
 QUNS_RUNNING_D3D_FULL_SCREEN = 3
+GUI_INMOVESIZE = 0x00000002
 
 # Capture shield window styles (invisible topmost tool window, hidden from taskbar & Alt+Tab)
 WS_POPUP = 0x80000000
@@ -122,6 +123,20 @@ class CURSORINFO(ctypes.Structure):
         ("flags", wintypes.DWORD),
         ("hCursor", wintypes.HANDLE),
         ("ptScreenPos", POINT),
+    ]
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", RECT),
     ]
 
 
@@ -255,6 +270,9 @@ user32.GetClipCursor.restype = wintypes.BOOL
 
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
+
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
 
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
@@ -444,6 +462,7 @@ class MasterInputHook:
         self._last_warp_ts = 0.0
         self._warp_lock_until = 0.0
         self._ignore_next_warp = False
+        self._dragging_window = False
 
         # Track held modifier VKs explicitly so multi-key state never desyncs
         self._held_ctrl_vks: Set[int] = set()
@@ -506,8 +525,28 @@ class MasterInputHook:
     def set_virtual_rect(self, left: int, top: int, right: int, bottom: int) -> None:
         self._virtual_rect = (int(left), int(top), int(right), int(bottom))
 
+    @staticmethod
+    def _is_foreground_in_movesize() -> bool:
+        """Return True when user is dragging/resizing a window titlebar or border on Master."""
+        try:
+            fg = user32.GetForegroundWindow()
+            if not fg:
+                return False
+            tid = user32.GetWindowThreadProcessId(fg, None)
+            if not tid:
+                return False
+            gti = GUITHREADINFO()
+            gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+            if not user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+                return False
+            return bool(gti.flags & GUI_INMOVESIZE)
+        except Exception:
+            return False
+
     def _record_interior_warp(self, prev_x: int, prev_y: int, cur_x: int, cur_y: int, now: float) -> bool:
         """Detect external SetCursorPos recentering used by games (Minecraft/Roblox/3D engines)."""
+        if self._dragging_window or self._physical_lmb_down:
+            return False
         vr = self._virtual_rect
         if vr is None:
             return False
@@ -870,11 +909,14 @@ class MasterInputHook:
 
                 x, y = int(info.pt.x), int(info.pt.y)
 
-                # Track physical LMB state across both Local & Remote modes
+                # Track physical LMB state & window move/size drag across Local & Remote modes
                 if wParam == WM_LBUTTONDOWN:
                     self._physical_lmb_down = True
+                    if not self._remote_active and self._hook_tid is not None:
+                        self._dragging_window = self._is_foreground_in_movesize()
                 elif wParam == WM_LBUTTONUP:
                     self._physical_lmb_down = False
+                    self._dragging_window = False
 
                 if not self._remote_active:
                     if wParam == WM_LBUTTONDOWN:
@@ -891,10 +933,14 @@ class MasterInputHook:
                             # Live Windows hook: use true OS cursor position prior to this move
                             # so SetCursorPos recentering & edge clamping never corrupt dx/dy.
                             cur_x, cur_y = get_cursor_pos()
+                            if self._physical_lmb_down and not self._dragging_window:
+                                self._dragging_window = self._is_foreground_in_movesize()
                             if self._ignore_next_warp:
                                 self._ignore_next_warp = False
                             elif (
                                 self._game_cursor_lock_guard
+                                and not self._physical_lmb_down
+                                and not self._dragging_window
                                 and self._last_local_x is not None
                                 and self._last_local_y is not None
                             ):

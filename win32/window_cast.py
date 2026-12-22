@@ -86,6 +86,14 @@ SMTO_ABORTIFHUNG = 0x0002
 PW_CLIENTONLY = 0x00000001
 PW_RENDERFULLCONTENT = 0x00000002
 DIB_RGB_COLORS = 0
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000
+_CHROMIUM_CLASSES = (
+    "Chrome_WidgetWin_1",
+    "Chrome_WidgetWin_0",
+    "EdgeWebView",
+    "WebViewHost",
+)
 
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 GUI_INMOVESIZE = 0x00000002
@@ -269,6 +277,19 @@ gdi32.GetDIBits.argtypes = [
     wintypes.UINT,
 ]
 gdi32.GetDIBits.restype = ctypes.c_int
+
+gdi32.BitBlt.argtypes = [
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+]
+gdi32.BitBlt.restype = wintypes.BOOL
 
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
@@ -765,11 +786,16 @@ def capture_window_jpeg(
             return None, last_checksum
         old_obj = gdi32.SelectObject(hdc_mem, hbmp)
 
-        ok = user32.PrintWindow(wh, hdc_mem, PW_RENDERFULLCONTENT)
-        if not ok:
-            ok = user32.PrintWindow(wh, hdc_mem, 0)
-        if not ok:
-            return None, last_checksum
+        cls_name = get_window_class(int(hwnd))
+        is_chromium = cls_name in _CHROMIUM_CLASSES
+        # For Chrome/Brave/Edge (DirectComposition), try PrintWindow(PW_RENDERFULLCONTENT) first,
+        # and if it returns a blank/black/stale buffer, fall back to BitBlt from the window DC.
+        if is_chromium:
+            ok = bool(user32.PrintWindow(wh, hdc_mem, PW_RENDERFULLCONTENT))
+        else:
+            ok = bool(user32.PrintWindow(wh, hdc_mem, PW_RENDERFULLCONTENT))
+            if not ok:
+                ok = bool(user32.PrintWindow(wh, hdc_mem, 0))
 
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -780,12 +806,44 @@ def capture_window_jpeg(
         bmi.bmiHeader.biCompression = 0  # BI_RGB
 
         buf = ctypes.create_string_buffer(w * h * 4)
-        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
-        if lines <= 0:
+        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS) if ok else 0
+        raw_bytes = buf.raw if lines > 0 else b""
+
+        # Detect flat/black/empty frames common in off-screen or GPU-composited Chromium windows
+        def _is_flat_or_empty(data: bytes) -> bool:
+            if not data or len(data) < 64:
+                return True
+            sample = data[::32]
+            first = sample[0]
+            if all(b == first for b in sample) and first < 16:
+                return True
+            # Check if nearly all pixels are black (R,G,B < 6)
+            non_dark = 0
+            for i in range(0, len(sample) - 3, 4):
+                if sample[i] > 6 or sample[i + 1] > 6 or sample[i + 2] > 6:
+                    non_dark += 1
+                    if non_dark >= 4:
+                        return False
+            return True
+
+        if not ok or lines <= 0 or _is_flat_or_empty(raw_bytes):
+            # Fallback 1: BitBlt from window DC (captures DWM/GPU surface when visible on desktop)
+            if gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, SRCCOPY | CAPTUREBLT):
+                lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
+                if lines > 0:
+                    raw_bytes = buf.raw
+                    ok = True
+        if not ok or lines <= 0:
+            # Fallback 2: legacy PrintWindow(0)
+            if user32.PrintWindow(wh, hdc_mem, 0):
+                lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
+                if lines > 0:
+                    raw_bytes = buf.raw
+                    ok = True
+        if not ok or lines <= 0 or not raw_bytes:
             return None, last_checksum
 
         # Fast C-level checksum on raw BGRA bytes to skip identical idle frames
-        raw_bytes = buf.raw
         checksum = zlib.adler32(raw_bytes) ^ (w << 16) ^ h
         if checksum == last_checksum and last_checksum != 0:
             return None, last_checksum

@@ -727,6 +727,7 @@ class ConnectControlApp:
 
         self._clip_text_var = tk.BooleanVar(value=self.config.clipboard_text)
         self._clip_img_var = tk.BooleanVar(value=self.config.clipboard_images and HAS_PIL)
+        self._clip_files_var = tk.BooleanVar(value=bool(self.config.clipboard_files))
 
         tk.Checkbutton(
             card_feat,
@@ -755,7 +756,20 @@ class ConnectControlApp:
             state="normal" if HAS_PIL else "disabled",
             command=self._on_clipboard_toggle,
         )
-        cb_img.pack(anchor="w", pady=(3, 8))
+        cb_img.pack(anchor="w", pady=(3, 3))
+
+        tk.Checkbutton(
+            card_feat,
+            text="Sync Clipboard Files (Explorer Copy/Paste)",
+            variable=self._clip_files_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9),
+            command=self._on_clipboard_toggle,
+        ).pack(anchor="w", pady=(0, 8))
 
         self._failsafe_label = tk.Label(
             card_feat,
@@ -1165,13 +1179,15 @@ class ConnectControlApp:
     def _on_clipboard_toggle(self) -> None:
         t = bool(self._clip_text_var.get())
         img = bool(self._clip_img_var.get())
+        files = bool(self._clip_files_var.get())
         if self._master:
-            self._master.update_clipboard_settings(t, img)
+            self._master.update_clipboard_settings(t, img, files)
         elif self._client:
-            self._client.update_clipboard_settings(t, img)
+            self._client.update_clipboard_settings(t, img, files)
         else:
             self.config.clipboard_text = t
             self.config.clipboard_images = img
+            self.config.clipboard_files = files
             self.config.save()
 
     def _refresh_displays(self) -> None:
@@ -1287,7 +1303,8 @@ class ConnectControlApp:
         if latest_cursor:
             self.canvas.update_cursor(*latest_cursor)
 
-        self.root.after(20, self._poll_ui_queue)
+        poll_ms = 8 if self._viewer_mgr.active_count > 0 else 20
+        self.root.after(poll_ms, self._poll_ui_queue)
 
     def _refresh_canvas_preview(self) -> None:
         """Render local monitors even before the Master/Client service starts."""

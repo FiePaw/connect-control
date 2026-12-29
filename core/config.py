@@ -29,6 +29,8 @@ MIN_CAST_FPS = 5
 MAX_CAST_FPS = 30
 MIN_CAST_QUALITY = 40
 MAX_CAST_QUALITY = 95
+MIN_CLIPBOARD_FILE_MB = 1
+MAX_CLIPBOARD_FILE_MB = 500
 
 AUDIO_MODE_OFF = "off"
 AUDIO_MODE_EXTENDED = "extended_windows"
@@ -48,7 +50,7 @@ def clamp_cast_fps(value: int) -> int:
     try:
         v = int(value)
     except (TypeError, ValueError):
-        return 20
+        return 30
     return max(MIN_CAST_FPS, min(MAX_CAST_FPS, v))
 
 
@@ -75,6 +77,14 @@ def clamp_audio_volume(value: int) -> int:
     return max(0, min(100, v))
 
 
+def clamp_clipboard_max_file_mb(value: int) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return 50
+    return max(MIN_CLIPBOARD_FILE_MB, min(MAX_CLIPBOARD_FILE_MB, v))
+
+
 def _generate_pin() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
 
@@ -99,13 +109,15 @@ class AppConfig:
     auto_connect: bool = True
     clipboard_text: bool = True
     clipboard_images: bool = True
+    clipboard_files: bool = True
     clipboard_max_mb: int = 10
+    clipboard_max_file_mb: int = 50
     scroll_sensitivity: float = 1.0
     scroll_reverse: bool = False
     game_cursor_lock_guard: bool = True
     window_cast_enabled: bool = True
     window_cast_allow_control: bool = True
-    window_cast_fps: int = 20
+    window_cast_fps: int = 30
     window_cast_quality: int = 80
     audio_mode: str = AUDIO_MODE_OFF  # "off", "extended_windows", "all"
     client_audio_enabled: bool = True
@@ -114,15 +126,18 @@ class AppConfig:
     layouts: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> "AppConfig":
-        if path.exists():
+    def load(cls, path: Path | None = None) -> "AppConfig":
+        target = path if path is not None else DEFAULT_CONFIG_PATH
+        if target.exists():
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(target.read_text(encoding="utf-8"))
                 valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
                 filtered = {k: v for k, v in raw.items() if k in valid_keys}
                 cfg = cls(**filtered)
                 if not cfg.pin or len(str(cfg.pin)) < 4:
                     cfg.pin = _generate_pin()
+                cfg.clipboard_files = bool(cfg.clipboard_files)
+                cfg.clipboard_max_file_mb = clamp_clipboard_max_file_mb(cfg.clipboard_max_file_mb)
                 cfg.scroll_sensitivity = clamp_scroll_sensitivity(cfg.scroll_sensitivity)
                 cfg.scroll_reverse = bool(cfg.scroll_reverse)
                 cfg.game_cursor_lock_guard = bool(cfg.game_cursor_lock_guard)
@@ -137,11 +152,14 @@ class AppConfig:
             except Exception:
                 pass
         cfg = cls()
-        cfg.save(path)
+        cfg.save(target)
         return cfg
 
-    def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
+    def save(self, path: Path | None = None) -> None:
+        target = path if path is not None else DEFAULT_CONFIG_PATH
         try:
+            self.clipboard_files = bool(self.clipboard_files)
+            self.clipboard_max_file_mb = clamp_clipboard_max_file_mb(self.clipboard_max_file_mb)
             self.scroll_sensitivity = clamp_scroll_sensitivity(self.scroll_sensitivity)
             self.scroll_reverse = bool(self.scroll_reverse)
             self.game_cursor_lock_guard = bool(self.game_cursor_lock_guard)
@@ -152,9 +170,9 @@ class AppConfig:
             self.audio_mode = normalize_audio_mode(self.audio_mode)
             self.client_audio_enabled = bool(self.client_audio_enabled)
             self.client_audio_volume = clamp_audio_volume(self.client_audio_volume)
-            tmp = path.with_suffix(".json.tmp")
+            tmp = target.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            os.replace(tmp, target)
         except Exception:
             pass
 

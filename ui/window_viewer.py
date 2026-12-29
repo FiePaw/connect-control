@@ -103,6 +103,7 @@ class RemoteWindowViewer:
         self._user_control_enabled = bool(allow_control)
 
         self._last_pil_image: Optional["Image.Image"] = None
+        self._last_jpeg_bytes: Optional[bytes] = None
         self._photo_ref: Optional["ImageTk.PhotoImage"] = None
         self._canvas_img_id: Optional[int] = None
         self._img_rect: Tuple[int, int, int, int] = (0, 0, max(1, int(width)), max(1, int(height)))
@@ -118,7 +119,7 @@ class RemoteWindowViewer:
 
         init_w = max(320, min(1920, int(width)))
         init_h = max(200, min(1080, int(height))) + self.HEADER_HEIGHT
-        self.win.geometry(f"{init_w}x{init_h}+{int(x)}+{int(y)}")
+        self.win.geometry(f"{init_w}x{init_h}{int(x):+d}{int(y):+d}")
 
         self._hwnd: int = 0
         self.win.update_idletasks()
@@ -196,6 +197,9 @@ class RemoteWindowViewer:
 
         # Interactive viewport input bindings
         self._canvas.bind("<Motion>", self._on_viewport_motion)
+        self._canvas.bind("<B1-Motion>", self._on_viewport_motion)
+        self._canvas.bind("<B2-Motion>", self._on_viewport_motion)
+        self._canvas.bind("<B3-Motion>", self._on_viewport_motion)
         self._canvas.bind("<ButtonPress-1>", lambda e: self._on_viewport_button(e, "left", True, False))
         self._canvas.bind("<Double-Button-1>", lambda e: self._on_viewport_button(e, "left", True, True))
         self._canvas.bind("<ButtonRelease-1>", lambda e: self._on_viewport_button(e, "left", False, False))
@@ -243,6 +247,8 @@ class RemoteWindowViewer:
                     0, 0, 0, 0, 0x0043,
                 )
                 user32.SetForegroundWindow(wintypes.HWND(self._hwnd))
+            if self.is_control_active:
+                self._canvas.focus_set()
             self.win.after(250, self._release_topmost)
         except Exception:
             pass
@@ -338,7 +344,7 @@ class RemoteWindowViewer:
         if not self.is_control_active or self._closed:
             return
         now = time.monotonic()
-        if now - self._last_move_ts < 0.02:
+        if now - self._last_move_ts < 0.016:
             return
         pos = self._canvas_to_norm(event.x, event.y)
         if pos is None:
@@ -463,7 +469,7 @@ class RemoteWindowViewer:
         if self._closed:
             return
         try:
-            self.win.geometry(f"+{int(x)}+{int(y)}")
+            self.win.geometry(f"{int(x):+d}{int(y):+d}")
         except Exception:
             pass
 
@@ -471,7 +477,13 @@ class RemoteWindowViewer:
         if self._closed or not HAS_PIL_TK:
             return
         try:
+            self._last_jpeg_bytes = image_bytes
             img = Image.open(io.BytesIO(image_bytes))
+            cw = self._canvas.winfo_width()
+            ch = self._canvas.winfo_height()
+            if cw > 64 and ch > 64:
+                # Hint libjpeg to decode at a reduced resolution in C when downscaling
+                img.draft("RGB", (cw, ch))
             img.load()
             self._last_pil_image = img
             self._render_current_image()
@@ -481,6 +493,13 @@ class RemoteWindowViewer:
     def _on_canvas_resize(self, _event=None) -> None:
         if self._closed:
             return
+        if self._last_jpeg_bytes is not None and self._last_pil_image is not None:
+            cw = self._canvas.winfo_width()
+            ch = self._canvas.winfo_height()
+            sw, sh = self._last_pil_image.size
+            if cw > sw + 16 or ch > sh + 16:
+                self.update_frame(self._last_jpeg_bytes)
+                return
         if self._last_pil_image is not None:
             self._render_current_image()
         elif self._placeholder_id is not None:
@@ -534,6 +553,7 @@ class RemoteWindowViewer:
             return
         self._closed = True
         self._last_pil_image = None
+        self._last_jpeg_bytes = None
         self._photo_ref = None
         try:
             self.win.destroy()

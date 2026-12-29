@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import socket
 import threading
@@ -12,9 +13,13 @@ from typing import Callable, Dict, List, Optional, Set
 
 from cryptography.exceptions import InvalidTag
 
-from core.config import AppConfig, clamp_audio_volume
+from core.config import AppConfig, clamp_audio_volume, clamp_clipboard_max_file_mb
 from core.protocol import (
+    CLIPBOARD_FILE_CHUNK_BYTES,
     DISCOVERY_MAGIC,
+    MSG_CLIPBOARD_FILE_CHUNK,
+    MSG_CLIPBOARD_FILE_DONE,
+    MSG_CLIPBOARD_FILE_META,
     MSG_CLIPBOARD_IMAGE,
     MSG_CLIPBOARD_TEXT,
     MSG_FOCUS_CHANGE,
@@ -36,12 +41,19 @@ from core.protocol import (
     UDP_AUDIO_MAGIC,
     UDP_MAGIC,
     get_local_ip,
+    pack_file_chunk,
     pin_fingerprint,
     recv_tcp_packet,
+    unpack_file_chunk,
     unpack_window_frame,
 )
 from win32.audio import ClientAudioPlayer
-from win32.clipboard import ClipboardSync, sha256_hex
+from win32.clipboard import (
+    ClipboardFileReceiver,
+    ClipboardSync,
+    collect_clipboard_files,
+    sha256_hex,
+)
 from win32.display import DisplayWatcher, MonitorInfo, get_monitors
 from win32.input_inject import ClientInputInjector
 
@@ -94,9 +106,15 @@ class ClientController:
         self._clipboard = ClipboardSync(
             on_local_text=self._handle_local_clipboard_text,
             on_local_image=self._handle_local_clipboard_image,
+            on_local_files=self._handle_local_clipboard_files,
             enable_text=config.clipboard_text,
             enable_images=config.clipboard_images,
+            enable_files=config.clipboard_files,
             max_bytes=config.clipboard_max_mb * 1024 * 1024,
+            max_file_bytes=clamp_clipboard_max_file_mb(config.clipboard_max_file_mb) * 1024 * 1024,
+        )
+        self._file_receiver = ClipboardFileReceiver(
+            max_bytes=clamp_clipboard_max_file_mb(config.clipboard_max_file_mb) * 1024 * 1024,
         )
         self._audio_player = ClientAudioPlayer(
             enabled=config.client_audio_enabled,
@@ -143,11 +161,14 @@ class ClientController:
             return f"{self._master_name} ({self._master_ip})"
         return ""
 
-    def update_clipboard_settings(self, text: bool, images: bool) -> None:
+    def update_clipboard_settings(self, text: bool, images: bool, files: Optional[bool] = None) -> None:
         self.config.clipboard_text = text
         self.config.clipboard_images = images
         self._clipboard.enable_text = text
         self._clipboard.enable_images = images
+        if files is not None:
+            self.config.clipboard_files = bool(files)
+            self._clipboard.enable_files = bool(files)
         self.config.save()
 
     def update_audio_settings(self, enabled: bool, volume: int, persist: bool = True) -> None:
@@ -288,6 +309,7 @@ class ClientController:
         self._injector.release_all_keys()
         self._display_watcher.stop()
         self._clipboard.stop()
+        self._file_receiver.clear()
 
         if self._sock:
             try:
@@ -554,6 +576,23 @@ class ClientController:
             if self.config.clipboard_images:
                 if self._clipboard.apply_remote_image(body, sha256_hex(body)):
                     self._log(f"Clipboard image received from Master ({len(body) // 1024} KB)")
+        elif mtype == MSG_CLIPBOARD_FILE_META:
+            if self.config.clipboard_files:
+                meta = json.loads(body.decode("utf-8"))
+                self._file_receiver.handle_meta(meta)
+        elif mtype == MSG_CLIPBOARD_FILE_CHUNK:
+            if self.config.clipboard_files:
+                tid, chunk = unpack_file_chunk(body)
+                self._file_receiver.handle_chunk(tid, chunk)
+        elif mtype == MSG_CLIPBOARD_FILE_DONE:
+            if self.config.clipboard_files:
+                data = json.loads(body.decode("utf-8"))
+                tid = str(data.get("transfer_id", ""))
+                res = self._file_receiver.handle_done(tid)
+                if res is not None:
+                    top_paths, digest = res
+                    if self._clipboard.apply_remote_files(top_paths, digest):
+                        self._log(f"Clipboard files received from Master ({len(top_paths)} item(s))")
 
     # ---------------- UDP Mouse & Audio Receiver ----------------
 
@@ -613,6 +652,73 @@ class ClientController:
             return
         self._enqueue_send(self._cipher.encrypt_tcp_frame(MSG_CLIPBOARD_IMAGE, png_bytes))
         self._log(f"Sent clipboard image to Master ({len(png_bytes) // 1024} KB)")
+
+    def _handle_local_clipboard_files(self, paths: List[str], digest: str) -> None:
+        if not self._connected or not self.config.clipboard_files or not paths:
+            return
+        threading.Thread(
+            target=self._send_files_to_master,
+            args=(list(paths), digest),
+            name="ClientClipFileSend",
+            daemon=True,
+        ).start()
+
+    def _enqueue_send_paced(self, frame: bytes) -> None:
+        while self._running and self._connected and self._send_queue.qsize() >= 32:
+            time.sleep(0.005)
+        if self._running and self._connected:
+            self._enqueue_send(frame)
+
+    def _send_files_to_master(self, paths: List[str], digest_override: str) -> None:
+        max_bytes = clamp_clipboard_max_file_mb(self.config.clipboard_max_file_mb) * 1024 * 1024
+        manifest = collect_clipboard_files(paths, max_bytes=max_bytes)
+        if manifest is None:
+            self._log("Skipped clipboard file sync (empty or exceeds size limit).")
+            return
+        entries, sources, total_size, digest = manifest
+        digest = digest_override or digest
+        tid = os.urandom(8).hex()
+        cipher = self._cipher
+
+        self._enqueue_send_paced(
+            cipher.encrypt_tcp_json(
+                MSG_CLIPBOARD_FILE_META,
+                {
+                    "transfer_id": tid,
+                    "digest": digest,
+                    "total_size": total_size,
+                    "entries": entries,
+                },
+            )
+        )
+        try:
+            for _rel, src_path in sources:
+                if not self._running or not self._connected:
+                    return
+                with open(src_path, "rb") as fh:
+                    while self._running and self._connected:
+                        chunk = fh.read(CLIPBOARD_FILE_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        self._enqueue_send_paced(
+                            cipher.encrypt_tcp_frame(
+                                MSG_CLIPBOARD_FILE_CHUNK,
+                                pack_file_chunk(tid, chunk),
+                            )
+                        )
+        except OSError as exc:
+            self._log(f"Clipboard file read error: {exc}")
+            return
+
+        self._enqueue_send_paced(
+            cipher.encrypt_tcp_json(
+                MSG_CLIPBOARD_FILE_DONE,
+                {"transfer_id": tid, "digest": digest},
+            )
+        )
+        self._log(
+            f"Sent clipboard files to Master ({len(entries)} item(s), {max(1, total_size // 1024)} KB)"
+        )
 
     def _log(self, msg: str) -> None:
         self._on_log(msg)

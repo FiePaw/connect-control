@@ -1,4 +1,4 @@
-"""Event-driven Windows Shared Clipboard (CF_UNICODETEXT + CF_DIB images) with anti-loop hashing."""
+"""Event-driven Windows Shared Clipboard (CF_UNICODETEXT + CF_DIB images + CF_HDROP files) with anti-loop hashing."""
 
 from __future__ import annotations
 
@@ -6,10 +6,14 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import io
+import os
+from pathlib import Path
+import shutil
 import struct
+import tempfile
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from PIL import Image
@@ -19,6 +23,7 @@ except Exception:
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+shell32 = ctypes.windll.shell32
 
 LRESULT = ctypes.c_ssize_t
 WPARAM = ctypes.c_size_t
@@ -26,14 +31,25 @@ LPARAM = ctypes.c_ssize_t
 
 CF_DIB = 8
 CF_UNICODETEXT = 13
+CF_HDROP = 15
 
 GMEM_MOVEABLE = 0x0002
+GMEM_ZEROINIT = 0x0040
 WM_CLIPBOARDUPDATE = 0x031D
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
 HWND_MESSAGE = wintypes.HWND(-3)
 
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+
+class DROPFILES(ctypes.Structure):
+    _fields_ = [
+        ("pFiles", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+        ("fNC", wintypes.BOOL),
+        ("fWide", wintypes.BOOL),
+    ]
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -118,6 +134,9 @@ kernel32.GlobalSize.restype = ctypes.c_size_t
 kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalFree.restype = wintypes.HGLOBAL
 
+shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+shell32.DragQueryFileW.restype = wintypes.UINT
+
 
 def _open_clipboard_retry(retries: int = 8, delay: float = 0.025) -> bool:
     for _ in range(retries):
@@ -174,6 +193,308 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+FILE_CLIP_STAGING_ROOT = Path(tempfile.gettempdir()) / "connect_control_clip"
+_STALE_STAGING_SECONDS = 2 * 60 * 60  # 2 hours
+_MAX_STAGED_TRANSFERS = 5
+
+
+def build_hdrop_bytes(paths: Sequence[str]) -> bytes:
+    """Build raw Windows CF_HDROP payload (DROPFILES header + double-null UTF-16LE paths)."""
+    clean = [str(Path(p).resolve()) for p in paths if p]
+    if not clean:
+        return b""
+    hdr = DROPFILES(pFiles=ctypes.sizeof(DROPFILES), pt=wintypes.POINT(0, 0), fNC=False, fWide=True)
+    file_list = ("\x00".join(clean) + "\x00\x00").encode("utf-16-le")
+    return bytes(hdr) + file_list
+
+
+def parse_hdrop_paths(hdrop_handle: int) -> List[str]:
+    """Read file/folder paths from a Windows CF_HDROP clipboard handle."""
+    if not hdrop_handle:
+        return []
+    count = int(shell32.DragQueryFileW(wintypes.HANDLE(hdrop_handle), 0xFFFFFFFF, None, 0))
+    paths: List[str] = []
+    for i in range(count):
+        length = int(shell32.DragQueryFileW(wintypes.HANDLE(hdrop_handle), i, None, 0))
+        if length <= 0:
+            continue
+        buf = ctypes.create_unicode_buffer(length + 1)
+        if shell32.DragQueryFileW(wintypes.HANDLE(hdrop_handle), i, buf, length + 1) > 0:
+            if buf.value:
+                paths.append(buf.value)
+    return paths
+
+
+def sanitize_rel_path(rel: str) -> Optional[str]:
+    """Normalize a relative archive/clipboard path and reject traversal/absolute paths."""
+    raw = str(rel or "").replace("\\", "/").strip()
+    if not raw or raw.startswith("/"):
+        return None
+    if len(raw) >= 2 and raw[1] == ":":
+        return None
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    # Reject trailing/embedded Windows-reserved control characters
+    if any(ord(ch) < 32 or ch in '<>:"|?*' for part in parts for ch in part):
+        return None
+    return "/".join(parts)
+
+
+def collect_clipboard_files(
+    paths: Sequence[str], max_bytes: int
+) -> Optional[Tuple[List[dict], List[Tuple[str, Path]], int, str]]:
+    """Expand copied files/folders into a safe transfer manifest.
+
+    Returns (entries, file_sources, total_size, digest) or None if empty or exceeds max_bytes.
+    entries: [{"rel": str, "size": int, "is_dir": bool}, ...]
+    file_sources: [(rel, absolute_path), ...] in exact streaming order.
+    """
+    entries: List[dict] = []
+    sources: List[Tuple[str, Path]] = []
+    total_size = 0
+    hasher = hashlib.sha256()
+
+    seen_names: set[str] = set()
+    for raw in sorted(set(str(p) for p in paths if p)):
+        p = Path(raw)
+        if not p.exists():
+            continue
+        top_name = sanitize_rel_path(p.name)
+        if not top_name or top_name.lower() in seen_names:
+            continue
+        seen_names.add(top_name.lower())
+
+        if p.is_dir():
+            entries.append({"rel": top_name, "size": 0, "is_dir": True})
+            hasher.update(f"D:{top_name}\n".encode("utf-8"))
+            for child in sorted(p.rglob("*")):
+                rel_sub = child.relative_to(p).as_posix()
+                rel = sanitize_rel_path(f"{top_name}/{rel_sub}")
+                if not rel:
+                    continue
+                if child.is_dir():
+                    entries.append({"rel": rel, "size": 0, "is_dir": True})
+                    hasher.update(f"D:{rel}\n".encode("utf-8"))
+                elif child.is_file():
+                    try:
+                        st = child.stat()
+                        size = int(st.st_size)
+                    except OSError:
+                        continue
+                    total_size += size
+                    if total_size > max_bytes:
+                        return None
+                    entries.append({"rel": rel, "size": size, "is_dir": False})
+                    sources.append((rel, child))
+                    hasher.update(f"F:{rel}:{size}:{int(st.st_mtime_ns)}\n".encode("utf-8"))
+        elif p.is_file():
+            try:
+                st = p.stat()
+                size = int(st.st_size)
+            except OSError:
+                continue
+            total_size += size
+            if total_size > max_bytes:
+                return None
+            entries.append({"rel": top_name, "size": size, "is_dir": False})
+            sources.append((top_name, p))
+            hasher.update(f"F:{top_name}:{size}:{int(st.st_mtime_ns)}\n".encode("utf-8"))
+
+    if not entries:
+        return None
+    return entries, sources, total_size, hasher.hexdigest()
+
+
+def cleanup_old_staged_transfers(root: Path = FILE_CLIP_STAGING_ROOT) -> None:
+    """Prune expired or excess clipboard file staging folders in %TEMP%."""
+    if not root.exists():
+        return
+    try:
+        now = time.time()
+        dirs = [d for d in root.iterdir() if d.is_dir()]
+        dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+        for idx, d in enumerate(dirs):
+            try:
+                age = now - d.stat().st_mtime
+                if idx >= _MAX_STAGED_TRANSFERS or age > _STALE_STAGING_SECONDS:
+                    shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+class _IncomingFileTransfer:
+    def __init__(self, transfer_id: str, base_dir: Path, entries: List[dict], total_size: int, digest: str) -> None:
+        self.transfer_id = transfer_id
+        self.base_dir = base_dir
+        self.digest = digest
+        self.total_size = total_size
+        self.bytes_received = 0
+        self.top_levels: List[str] = []
+        self._files: List[Tuple[Path, int]] = []
+        self._file_idx = 0
+        self._file_written = 0
+        self._fh = None
+        self.failed = False
+
+        base_resolved = base_dir.resolve()
+        seen_top: set[str] = set()
+        for item in entries:
+            rel = sanitize_rel_path(str(item.get("rel", "")))
+            if not rel:
+                self.failed = True
+                break
+            dest = (base_dir / rel).resolve()
+            try:
+                dest.relative_to(base_resolved)
+            except ValueError:
+                self.failed = True
+                break
+            top = rel.split("/", 1)[0]
+            if top not in seen_top:
+                seen_top.add(top)
+                self.top_levels.append(str((base_dir / top).resolve()))
+
+            if item.get("is_dir"):
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                size = max(0, int(item.get("size", 0)))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                self._files.append((dest, size))
+                if size == 0:
+                    dest.touch()
+
+        if not self.failed:
+            self._advance_file()
+
+    def _close_handle(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+    def _advance_file(self) -> None:
+        self._close_handle()
+        while self._file_idx < len(self._files):
+            path, size = self._files[self._file_idx]
+            if size == 0:
+                self._file_idx += 1
+                self._file_written = 0
+                continue
+            self._fh = open(path, "wb")
+            self._file_written = 0
+            return
+
+    def write_chunk(self, data: bytes) -> bool:
+        if self.failed or not data:
+            return not self.failed
+        if self.bytes_received + len(data) > self.total_size:
+            self.abort()
+            return False
+        pos = 0
+        end = len(data)
+        try:
+            while pos < end and self._file_idx < len(self._files):
+                if self._fh is None:
+                    self._advance_file()
+                    if self._fh is None:
+                        break
+                _, target_size = self._files[self._file_idx]
+                remaining = target_size - self._file_written
+                take = min(remaining, end - pos)
+                self._fh.write(data[pos : pos + take])
+                pos += take
+                self._file_written += take
+                self.bytes_received += take
+                if self._file_written >= target_size:
+                    self._file_idx += 1
+                    self._advance_file()
+            return True
+        except Exception:
+            self.abort()
+            return False
+
+    def finalize(self) -> Optional[Tuple[List[str], str]]:
+        self._close_handle()
+        if self.failed or self.bytes_received != self.total_size:
+            self.abort()
+            return None
+        return self.top_levels, self.digest
+
+    def abort(self) -> None:
+        self.failed = True
+        self._close_handle()
+        shutil.rmtree(self.base_dir, ignore_errors=True)
+
+
+class ClipboardFileReceiver:
+    """Reassembles chunked encrypted clipboard files safely into %TEMP% staging folders."""
+
+    def __init__(self, max_bytes: int = 50 * 1024 * 1024, staging_root: Path = FILE_CLIP_STAGING_ROOT) -> None:
+        self.max_bytes = max_bytes
+        self._staging_root = staging_root
+        self._lock = threading.Lock()
+        self._active: Dict[str, _IncomingFileTransfer] = {}
+
+    def handle_meta(self, meta: dict) -> bool:
+        tid = str(meta.get("transfer_id", "")).strip()
+        if len(tid) != 16 or not all(ch in "0123456789abcdefABCDEF" for ch in tid):
+            return False
+        total_size = int(meta.get("total_size", -1))
+        if total_size < 0 or total_size > self.max_bytes:
+            return False
+        entries = meta.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return False
+        digest = str(meta.get("digest", ""))
+
+        cleanup_old_staged_transfers(self._staging_root)
+        base_dir = self._staging_root / tid
+        if base_dir.exists():
+            shutil.rmtree(base_dir, ignore_errors=True)
+        base_dir.mkdir(parents=True, exist_ok=True)
+
+        xfer = _IncomingFileTransfer(tid, base_dir, entries, total_size, digest)
+        if xfer.failed:
+            xfer.abort()
+            return False
+        with self._lock:
+            old = self._active.pop(tid, None)
+            if old is not None:
+                old.abort()
+            self._active[tid] = xfer
+        return True
+
+    def handle_chunk(self, transfer_id: str, data: bytes) -> bool:
+        with self._lock:
+            xfer = self._active.get(transfer_id)
+        if xfer is None:
+            return False
+        ok = xfer.write_chunk(data)
+        if not ok:
+            with self._lock:
+                self._active.pop(transfer_id, None)
+        return ok
+
+    def handle_done(self, transfer_id: str) -> Optional[Tuple[List[str], str]]:
+        with self._lock:
+            xfer = self._active.pop(transfer_id, None)
+        if xfer is None:
+            return None
+        return xfer.finalize()
+
+    def clear(self) -> None:
+        with self._lock:
+            active = list(self._active.values())
+            self._active.clear()
+        for xfer in active:
+            xfer.abort()
+
+
 class ClipboardSync:
     """Monitors the Windows clipboard via WM_CLIPBOARDUPDATE and applies remote clipboard updates."""
 
@@ -181,15 +502,21 @@ class ClipboardSync:
         self,
         on_local_text: Callable[[str, str], None],
         on_local_image: Callable[[bytes, str], None],
+        on_local_files: Optional[Callable[[List[str], str], None]] = None,
         enable_text: bool = True,
         enable_images: bool = True,
+        enable_files: bool = True,
         max_bytes: int = 10 * 1024 * 1024,
+        max_file_bytes: int = 50 * 1024 * 1024,
     ) -> None:
         self._on_local_text = on_local_text
         self._on_local_image = on_local_image
+        self._on_local_files = on_local_files
         self.enable_text = enable_text
         self.enable_images = enable_images
+        self.enable_files = enable_files
         self.max_bytes = max_bytes
+        self.max_file_bytes = max_file_bytes
 
         self._lock = threading.Lock()
         self._last_hash: str = ""
@@ -291,17 +618,60 @@ class ClipboardSync:
         finally:
             user32.CloseClipboard()
 
+    def apply_remote_files(self, paths: Sequence[str], content_hash: str | None = None) -> bool:
+        """Write remote file/folder paths to the local Windows clipboard as CF_HDROP."""
+        if not self.enable_files or not paths:
+            return False
+        payload = build_hdrop_bytes(paths)
+        if not payload:
+            return False
+        digest = content_hash or sha256_hex(payload)
+        with self._lock:
+            if digest == self._last_hash:
+                return False
+            self._last_hash = digest
+            self._suppress_until = time.monotonic() + 1.0
+
+        if not _open_clipboard_retry():
+            return False
+        try:
+            user32.EmptyClipboard()
+            hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+            if not hmem:
+                return False
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                kernel32.GlobalFree(hmem)
+                return False
+            try:
+                ctypes.memmove(ptr, payload, len(payload))
+            finally:
+                kernel32.GlobalUnlock(hmem)
+            if not user32.SetClipboardData(CF_HDROP, hmem):
+                kernel32.GlobalFree(hmem)
+                return False
+            return True
+        finally:
+            user32.CloseClipboard()
+
     def _read_clipboard_and_notify(self) -> None:
         if time.monotonic() < self._suppress_until:
             return
-        if not self.enable_text and not self.enable_images:
+        if not self.enable_text and not self.enable_images and not self.enable_files:
             return
         if not _open_clipboard_retry():
             return
+        files_val: Optional[List[str]] = None
         text_val: Optional[str] = None
         dib_val: Optional[bytes] = None
         try:
-            if self.enable_text and user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            if self.enable_files and self._on_local_files and user32.IsClipboardFormatAvailable(CF_HDROP):
+                handle = user32.GetClipboardData(CF_HDROP)
+                if handle:
+                    parsed = parse_hdrop_paths(handle)
+                    if parsed:
+                        files_val = parsed
+            elif self.enable_text and user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
                 handle = user32.GetClipboardData(CF_UNICODETEXT)
                 if handle:
                     ptr = kernel32.GlobalLock(handle)
@@ -324,7 +694,16 @@ class ClipboardSync:
         finally:
             user32.CloseClipboard()
 
-        if text_val is not None:
+        if files_val is not None and self._on_local_files:
+            manifest = collect_clipboard_files(files_val, max_bytes=self.max_file_bytes)
+            if manifest is not None:
+                _entries, _sources, _total, digest = manifest
+                with self._lock:
+                    if digest == self._last_hash:
+                        return
+                    self._last_hash = digest
+                self._on_local_files(files_val, digest)
+        elif text_val is not None:
             raw = text_val.encode("utf-8")
             if 0 < len(raw) <= self.max_bytes:
                 digest = sha256_hex(raw)

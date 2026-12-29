@@ -54,6 +54,13 @@ MSG_WINDOW_MOVE = 14
 MSG_WINDOW_DRAG = 15
 MSG_WINDOW_INPUT = 16
 MSG_WINDOW_MODE = 17
+MSG_CLIPBOARD_FILE_META = 18
+MSG_CLIPBOARD_FILE_CHUNK = 19
+MSG_CLIPBOARD_FILE_DONE = 20
+
+# Chunk size for encrypted LAN clipboard file transfers (keeps TCP responsive for input)
+CLIPBOARD_FILE_CHUNK_BYTES = 256 * 1024
+FILE_TRANSFER_ID_BYTES = 16
 
 # Image format tags inside MSG_WINDOW_FRAME
 FRAME_FMT_JPEG = 1
@@ -62,6 +69,22 @@ FRAME_FMT_PNG = 2
 _UDP_MOUSE_STRUCT = struct.Struct("!IiiB")
 _UDP_AUDIO_HEADER = struct.Struct("!IIB")
 _WINDOW_FRAME_HEADER = struct.Struct("!IHHB")
+
+
+def pack_file_chunk(transfer_id: str, data: bytes) -> bytes:
+    """Pack a clipboard file chunk: [16B ASCII transfer_id][raw bytes]."""
+    tid = transfer_id.encode("ascii")
+    if len(tid) != FILE_TRANSFER_ID_BYTES:
+        raise ValueError(f"transfer_id must be {FILE_TRANSFER_ID_BYTES} ASCII bytes")
+    return tid + data
+
+
+def unpack_file_chunk(body: bytes) -> Tuple[str, bytes]:
+    """Unpack a clipboard file chunk into (transfer_id, raw bytes)."""
+    if len(body) < FILE_TRANSFER_ID_BYTES:
+        raise ValueError("File chunk payload too short")
+    tid = body[:FILE_TRANSFER_ID_BYTES].decode("ascii")
+    return tid, body[FILE_TRANSFER_ID_BYTES:]
 
 
 def pack_window_frame(wid: int, width: int, height: int, fmt: int, image_bytes: bytes) -> bytes:

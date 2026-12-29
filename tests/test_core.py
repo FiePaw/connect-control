@@ -29,6 +29,14 @@ from win32.display import MonitorInfo, enable_dpi_awareness, get_monitors
 from win32.input_inject import INPUT
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_config(tmp_path, monkeypatch):
+    """Prevent tests from overwriting the user's real config.json."""
+    import core.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "DEFAULT_CONFIG_PATH", tmp_path / "test_config.json")
+
+
 def test_protocol_aes_gcm_roundtrip_and_wrong_pin():
     c1 = PacketCipher("123456")
     c2 = PacketCipher("123456")
@@ -1168,3 +1176,200 @@ def test_game_cursor_lock_guard_config_and_hook_logic(tmp_path):
     t0 = 100.0
     assert hook._record_interior_warp(960, 540, 1000, 560, t0) is False
     assert hook._record_interior_warp(960, 540, 990, 550, t0 + 0.05) is True
+
+
+def test_is_frame_flat_or_empty_checks_all_rgb_channels():
+    from win32.window_cast import _is_frame_flat_or_empty
+
+    # Solid pure red (B=0, G=0, R=255) must NOT be misclassified as black/empty
+    red_bgrx = b"\x00\x00\xff\xff" * 2048
+    assert _is_frame_flat_or_empty(red_bgrx) is False
+
+    # Solid pure green (B=0, G=255, R=0) must NOT be misclassified as black/empty
+    green_bgrx = b"\x00\xff\x00\xff" * 2048
+    assert _is_frame_flat_or_empty(green_bgrx) is False
+
+    # Pure black frame MUST be classified as empty/flat
+    black_bgrx = b"\x00\x00\x00\xff" * 2048
+    assert _is_frame_flat_or_empty(black_bgrx) is True
+    assert _is_frame_flat_or_empty(b"") is True
+
+
+def test_clipboard_files_protocol_manifest_and_receiver(tmp_path):
+    from core.config import clamp_clipboard_max_file_mb
+    from core.protocol import pack_file_chunk, unpack_file_chunk
+    from win32.clipboard import (
+        ClipboardFileReceiver,
+        DROPFILES,
+        build_hdrop_bytes,
+        collect_clipboard_files,
+        sanitize_rel_path,
+    )
+
+    # 1. Config persistence & clamping
+    cfg_path = tmp_path / "fcfg.json"
+    cfg = AppConfig(clipboard_files=False, clipboard_max_file_mb=9999)
+    cfg.save(cfg_path)
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.clipboard_files is False
+    assert loaded.clipboard_max_file_mb == 500
+    assert clamp_clipboard_max_file_mb(0) == 1
+
+    # 2. Chunk pack/unpack
+    raw_chunk = b"hello-file-bytes" * 10
+    packed = pack_file_chunk("0123456789abcdef", raw_chunk)
+    assert unpack_file_chunk(packed) == ("0123456789abcdef", raw_chunk)
+    with pytest.raises(ValueError):
+        pack_file_chunk("short", raw_chunk)
+
+    # 3. Path traversal rejection
+    assert sanitize_rel_path("folder/sub/file.txt") == "folder/sub/file.txt"
+    assert sanitize_rel_path("folder\\a.txt") == "folder/a.txt"
+    assert sanitize_rel_path("../evil.txt") is None
+    assert sanitize_rel_path("a/../../evil.txt") is None
+    assert sanitize_rel_path("/etc/passwd") is None
+    assert sanitize_rel_path("C:\\Windows\\system32\\cmd.exe") is None
+    assert sanitize_rel_path("bad<name>.txt") is None
+
+    # 4. DROPFILES / CF_HDROP binary format
+    f1 = tmp_path / "alpha.txt"
+    f1.write_bytes(b"ALPHA" * 100)
+    sub_dir = tmp_path / "bundle"
+    (sub_dir / "nested").mkdir(parents=True)
+    f2 = sub_dir / "nested" / "beta.bin"
+    payload_b = bytes(range(256)) * 50
+    f2.write_bytes(payload_b)
+    empty_file = sub_dir / "empty.txt"
+    empty_file.write_bytes(b"")
+
+    hdrop = build_hdrop_bytes([str(f1), str(sub_dir)])
+    hdr = DROPFILES.from_buffer_copy(hdrop[: ctypes.sizeof(DROPFILES)])
+    assert hdr.pFiles == ctypes.sizeof(DROPFILES) == 20
+    assert hdr.fWide == 1
+    decoded_tail = hdrop[hdr.pFiles :].decode("utf-16-le")
+    assert decoded_tail.endswith("\x00\x00")
+    parsed_list = [x for x in decoded_tail[:-2].split("\x00") if x]
+    assert len(parsed_list) == 2
+
+    # 5. Collect manifest + size limit enforcement
+    assert collect_clipboard_files([str(f1), str(sub_dir)], max_bytes=100) is None
+    manifest = collect_clipboard_files([str(f1), str(sub_dir)], max_bytes=1024 * 1024)
+    assert manifest is not None
+    entries, sources, total_size, digest = manifest
+    assert total_size == 500 + len(payload_b)
+    assert len(sources) == 3  # alpha.txt, empty.txt, beta.bin
+
+    # 6. Receiver reassembly across arbitrary small chunk boundaries
+    recv_root = tmp_path / "staging"
+    receiver = ClipboardFileReceiver(max_bytes=1024 * 1024, staging_root=recv_root)
+    tid = "a1b2c3d4e5f60718"
+    assert receiver.handle_meta(
+        {"transfer_id": tid, "digest": digest, "total_size": total_size, "entries": entries}
+    )
+    stream = bytearray()
+    for _rel, src in sources:
+        stream.extend(src.read_bytes())
+    step = 777
+    for off in range(0, len(stream), step):
+        assert receiver.handle_chunk(tid, bytes(stream[off : off + step])) is True
+    done = receiver.handle_done(tid)
+    assert done is not None
+    top_levels, done_digest = done
+    assert done_digest == digest
+    assert len(top_levels) == 2
+    assert (recv_root / tid / "alpha.txt").read_bytes() == b"ALPHA" * 100
+    assert (recv_root / tid / "bundle" / "nested" / "beta.bin").read_bytes() == payload_b
+    assert (recv_root / tid / "bundle" / "empty.txt").read_bytes() == b""
+
+    # Reject traversal entry in meta
+    assert (
+        receiver.handle_meta(
+            {
+                "transfer_id": "deadbeef00112233",
+                "digest": "x",
+                "total_size": 1,
+                "entries": [{"rel": "../escape.txt", "size": 1, "is_dir": False}],
+            }
+        )
+        is False
+    )
+
+
+def test_loopback_clipboard_file_transfer_master_to_client(tmp_path):
+    from core.network_client import ClientController
+    from core.network_master import MasterController
+
+    tcp_port = _free_port()
+    udp_port = _free_port()
+    disc_port = _free_port()
+
+    m_cfg = AppConfig(
+        device_id="file-master",
+        device_name="FILE-MASTER",
+        mode="master",
+        pin="334455",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        clipboard_files=True,
+        clipboard_max_file_mb=10,
+    )
+    c_cfg = AppConfig(
+        device_id="file-client",
+        device_name="FILE-CLIENT",
+        mode="client",
+        pin="334455",
+        discovery_port=disc_port,
+        tcp_port=tcp_port,
+        udp_port=udp_port,
+        manual_host="127.0.0.1",
+        clipboard_files=True,
+        clipboard_max_file_mb=10,
+    )
+
+    received_files: list[tuple[list[str], str | None]] = []
+    master = MasterController(m_cfg, on_log=lambda _m: None, on_state_changed=lambda: None)
+    client = ClientController(
+        c_cfg,
+        on_log=lambda _m: None,
+        on_state_changed=lambda: None,
+        on_masters_updated=lambda _m: None,
+    )
+    # Stub clipboard write so test never mutates the user's real OS clipboard
+    client._clipboard.apply_remote_files = (  # type: ignore[method-assign]
+        lambda paths, digest=None: received_files.append((list(paths), digest)) or True
+    )
+
+    src_dir = tmp_path / "share_folder"
+    src_dir.mkdir()
+    src_file = src_dir / "notes.txt"
+    src_file.write_bytes(b"Connect Control LAN file copy-paste!\n" * 40)
+
+    try:
+        master.start()
+        client.start(manual_host="127.0.0.1")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if client.is_connected and master.topology.get_device("file-client") is not None:
+                break
+            time.sleep(0.05)
+        assert client.is_connected
+
+        master._handle_local_clipboard_files([str(src_dir)], "test-digest-01")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if received_files:
+                break
+            time.sleep(0.05)
+
+        assert len(received_files) == 1
+        top_paths, digest = received_files[0]
+        assert digest == "test-digest-01"
+        assert len(top_paths) == 1
+        staged_folder = Path(top_paths[0])
+        assert staged_folder.name == "share_folder"
+        assert (staged_folder / "notes.txt").read_bytes() == src_file.read_bytes()
+    finally:
+        client.stop()
+        master.stop()

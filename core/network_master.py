@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import queue
 import socket
 import threading
@@ -17,12 +18,17 @@ from core.config import (
     AppConfig,
     clamp_cast_fps,
     clamp_cast_quality,
+    clamp_clipboard_max_file_mb,
     clamp_scroll_sensitivity,
     normalize_audio_mode,
 )
 from core.protocol import (
+    CLIPBOARD_FILE_CHUNK_BYTES,
     DISCOVERY_MAGIC,
     FRAME_FMT_JPEG,
+    MSG_CLIPBOARD_FILE_CHUNK,
+    MSG_CLIPBOARD_FILE_DONE,
+    MSG_CLIPBOARD_FILE_META,
     MSG_CLIPBOARD_IMAGE,
     MSG_CLIPBOARD_TEXT,
     MSG_FOCUS_CHANGE,
@@ -42,13 +48,20 @@ from core.protocol import (
     MSG_WINDOW_STOP,
     PacketCipher,
     get_local_ip,
+    pack_file_chunk,
     pack_window_frame,
     pin_fingerprint,
     recv_tcp_packet,
+    unpack_file_chunk,
 )
 from core.topology import TopologyManager
 from win32.audio import AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, MasterAudioStreamer
-from win32.clipboard import ClipboardSync, sha256_hex
+from win32.clipboard import (
+    ClipboardFileReceiver,
+    ClipboardSync,
+    collect_clipboard_files,
+    sha256_hex,
+)
 from win32.display import DisplayWatcher, MonitorInfo, get_monitors, get_virtual_screen_rect
 from win32.input_hook import MasterInputHook, is_d3d_fullscreen_active
 from win32.window_cast import (
@@ -56,6 +69,7 @@ from win32.window_cast import (
     ParkedWindowState,
     cancel_window_drag,
     capture_window_jpeg,
+    clear_capture_cache,
     get_foreground_castable_window,
     get_window_at_point,
     get_window_pid,
@@ -65,6 +79,7 @@ from win32.window_cast import (
     is_window_in_movesize,
     is_window_valid_for_cast,
     park_window_offscreen,
+    release_capture_cache,
     restore_parked_window,
 )
 
@@ -93,8 +108,8 @@ class ClientSession:
         except queue.Full:
             pass
 
-    def enqueue_media(self, frame: bytes, max_backlog: int = 10) -> bool:
-        """Enqueue a live window frame only if the TCP send queue has low backlog (keeps input 0-lag)."""
+    def enqueue_media(self, frame: bytes, max_backlog: int = 2) -> bool:
+        """Enqueue a live window frame only if the TCP send queue has low backlog (keeps latency & input lag tight)."""
         if not self.alive or self.send_queue.qsize() > max_backlog:
             return False
         try:
@@ -165,6 +180,7 @@ class MasterController:
         self._cast_windows: Dict[int, ActiveWindowCast] = {}
         self._next_wid: int = 1
         self._cast_wakeup = threading.Event()
+        self._cast_boost_until: float = 0.0
         # Local drag candidate captured on WM_LBUTTONDOWN: (hwnd, orig_rect, down_x, down_y)
         self._drag_candidate: Optional[Tuple[int, Tuple[int, int, int, int], int, int]] = None
         # Active window being carried from Master -> Client while physical LMB is still held
@@ -198,9 +214,15 @@ class MasterController:
         self._clipboard = ClipboardSync(
             on_local_text=self._handle_local_clipboard_text,
             on_local_image=self._handle_local_clipboard_image,
+            on_local_files=self._handle_local_clipboard_files,
             enable_text=config.clipboard_text,
             enable_images=config.clipboard_images,
+            enable_files=config.clipboard_files,
             max_bytes=config.clipboard_max_mb * 1024 * 1024,
+            max_file_bytes=clamp_clipboard_max_file_mb(config.clipboard_max_file_mb) * 1024 * 1024,
+        )
+        self._file_receiver = ClipboardFileReceiver(
+            max_bytes=clamp_clipboard_max_file_mb(config.clipboard_max_file_mb) * 1024 * 1024,
         )
         self._audio = MasterAudioStreamer(
             on_audio_chunk=self._handle_audio_chunk,
@@ -230,11 +252,14 @@ class MasterController:
                 vals.append(c.hwnd)
         return tuple(vals)
 
-    def update_clipboard_settings(self, text: bool, images: bool) -> None:
+    def update_clipboard_settings(self, text: bool, images: bool, files: Optional[bool] = None) -> None:
         self.config.clipboard_text = text
         self.config.clipboard_images = images
         self._clipboard.enable_text = text
         self._clipboard.enable_images = images
+        if files is not None:
+            self.config.clipboard_files = bool(files)
+            self._clipboard.enable_files = bool(files)
         self.config.save()
 
     def update_window_cast_settings(
@@ -412,6 +437,8 @@ class MasterController:
         self._hook.stop()
         self._display_watcher.stop()
         self._clipboard.stop()
+        self._file_receiver.clear()
+        clear_capture_cache()
 
         if self._tcp_server:
             try:
@@ -752,6 +779,7 @@ class MasterController:
             return False
 
         self._sync_audio_targets()
+        release_capture_cache(cast.hwnd)
 
         if notify_client:
             with self._sessions_lock:
@@ -819,8 +847,8 @@ class MasterController:
                 if not sess or not sess.alive:
                     dead_wids.append((item.wid, "Client disconnected"))
                     continue
-                # Backpressure guard: skip capture work if TCP queue already has queued frames
-                if sess.send_queue.qsize() > 8:
+                # Backpressure guard: keep queue tight so Wi-Fi jitter never builds stale frame lag
+                if sess.send_queue.qsize() > 2:
                     continue
 
                 frame_res, checksum = capture_window_jpeg(
@@ -830,17 +858,18 @@ class MasterController:
                 )
                 if frame_res is not None:
                     fw, fh, jpeg_bytes = frame_res
-                    item.last_checksum = checksum
-                    item.width = fw
-                    item.height = fh
                     payload = pack_window_frame(item.wid, fw, fh, FRAME_FMT_JPEG, jpeg_bytes)
-                    sess.enqueue_media(self._cipher.encrypt_tcp_frame(MSG_WINDOW_FRAME, payload))
+                    if sess.enqueue_media(self._cipher.encrypt_tcp_frame(MSG_WINDOW_FRAME, payload)):
+                        item.last_checksum = checksum
+                        item.width = fw
+                        item.height = fh
 
             for wid, reason in dead_wids:
                 self.recall_window(wid, reason=reason, notify_client=(reason != "Client disconnected"))
 
             elapsed = time.monotonic() - t0
-            sleep_for = max(0.005, interval - elapsed)
+            target_interval = 0.016 if time.monotonic() < self._cast_boost_until else interval
+            sleep_for = max(0.002, min(interval, target_interval) - elapsed)
             self._cast_wakeup.clear()
             self._cast_wakeup.wait(timeout=sleep_for)
 
@@ -1102,8 +1131,9 @@ class MasterController:
             if cast is None or cast.target_device_id != session.device_id:
                 return
             cast.last_input_hwnd = inject_window_input(cast.hwnd, ev, cast.last_input_hwnd)
-            # Wake capture loop immediately so user sees responsive UI feedback after clicks/typing
+            # Burst-poll briefly after interactive input so clicks/scrolls/typing feel immediate
             if ev.get("kind") != "move":
+                self._cast_boost_until = time.monotonic() + 0.35
                 self._cast_wakeup.set()
         elif mtype == MSG_CLIPBOARD_TEXT:
             if self.config.clipboard_text:
@@ -1119,6 +1149,24 @@ class MasterController:
                 if self._clipboard.apply_remote_image(body, digest):
                     self._log(f"Clipboard image synced from {session.name} ({len(body) // 1024} KB)")
                 self._broadcast_clipboard(MSG_CLIPBOARD_IMAGE, body, exclude_id=session.device_id)
+        elif mtype == MSG_CLIPBOARD_FILE_META:
+            if self.config.clipboard_files:
+                meta = json.loads(body.decode("utf-8"))
+                self._file_receiver.handle_meta(meta)
+        elif mtype == MSG_CLIPBOARD_FILE_CHUNK:
+            if self.config.clipboard_files:
+                tid, chunk = unpack_file_chunk(body)
+                self._file_receiver.handle_chunk(tid, chunk)
+        elif mtype == MSG_CLIPBOARD_FILE_DONE:
+            if self.config.clipboard_files:
+                data = json.loads(body.decode("utf-8"))
+                tid = str(data.get("transfer_id", ""))
+                res = self._file_receiver.handle_done(tid)
+                if res is not None:
+                    top_paths, digest = res
+                    if self._clipboard.apply_remote_files(top_paths, digest):
+                        self._log(f"Clipboard files received from {session.name} ({len(top_paths)} item(s))")
+                    self._start_file_broadcast(top_paths, exclude_id=session.device_id, digest_override=digest)
 
     def _heartbeat_loop(self) -> None:
         while self._running:
@@ -1379,6 +1427,92 @@ class MasterController:
             return
         if self._broadcast_clipboard(MSG_CLIPBOARD_IMAGE, png_bytes):
             self._log(f"Shared clipboard image to clients ({len(png_bytes) // 1024} KB)")
+
+    def _handle_local_clipboard_files(self, paths: List[str], digest: str) -> None:
+        if not self._running or not self.config.clipboard_files or not paths:
+            return
+        self._start_file_broadcast(paths, exclude_id=None, digest_override=digest)
+
+    def _enqueue_to_sessions_paced(self, targets: List[ClientSession], frame: bytes) -> None:
+        for sess in targets:
+            if not self._running or not sess.alive:
+                continue
+            while self._running and sess.alive and sess.send_queue.qsize() >= 32:
+                time.sleep(0.005)
+            sess.enqueue(frame)
+
+    def _start_file_broadcast(
+        self,
+        paths: List[str],
+        exclude_id: Optional[str] = None,
+        digest_override: Optional[str] = None,
+    ) -> None:
+        with self._sessions_lock:
+            targets = [s for dev_id, s in self._sessions.items() if dev_id != exclude_id and s.alive]
+        if not targets:
+            return
+        threading.Thread(
+            target=self._send_files_to_sessions,
+            args=(list(paths), targets, digest_override),
+            name="MasterClipFileSend",
+            daemon=True,
+        ).start()
+
+    def _send_files_to_sessions(
+        self,
+        paths: List[str],
+        targets: List[ClientSession],
+        digest_override: Optional[str] = None,
+    ) -> None:
+        max_bytes = clamp_clipboard_max_file_mb(self.config.clipboard_max_file_mb) * 1024 * 1024
+        manifest = collect_clipboard_files(paths, max_bytes=max_bytes)
+        if manifest is None:
+            self._log("Skipped clipboard file sync (empty or exceeds size limit).")
+            return
+        entries, sources, total_size, digest = manifest
+        if digest_override:
+            digest = digest_override
+        tid = os.urandom(8).hex()
+        cipher = self._cipher
+
+        meta_frame = cipher.encrypt_tcp_json(
+            MSG_CLIPBOARD_FILE_META,
+            {
+                "transfer_id": tid,
+                "digest": digest,
+                "total_size": total_size,
+                "entries": entries,
+            },
+        )
+        self._enqueue_to_sessions_paced(targets, meta_frame)
+
+        try:
+            for _rel, src_path in sources:
+                if not self._running:
+                    return
+                with open(src_path, "rb") as fh:
+                    while self._running:
+                        chunk = fh.read(CLIPBOARD_FILE_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        frame = cipher.encrypt_tcp_frame(
+                            MSG_CLIPBOARD_FILE_CHUNK,
+                            pack_file_chunk(tid, chunk),
+                        )
+                        self._enqueue_to_sessions_paced(targets, frame)
+        except OSError as exc:
+            self._log(f"Clipboard file read error: {exc}")
+            return
+
+        done_frame = cipher.encrypt_tcp_json(
+            MSG_CLIPBOARD_FILE_DONE,
+            {"transfer_id": tid, "digest": digest},
+        )
+        self._enqueue_to_sessions_paced(targets, done_frame)
+        self._log(
+            f"Shared clipboard files to {len(targets)} client(s) "
+            f"({len(entries)} item(s), {max(1, total_size // 1024)} KB)"
+        )
 
     def _broadcast_clipboard(self, msg_type: int, payload: bytes, exclude_id: Optional[str] = None) -> bool:
         frame = self._cipher.encrypt_tcp_frame(msg_type, payload)
